@@ -120,7 +120,7 @@ impl AsyncStreamingNode for LlamaCppEmbeddingNode {
         let tensor_data: Vec<u8> = embedding.iter().flat_map(|&x| x.to_le_bytes()).collect();
 
         Ok(RuntimeData::Tensor {
-            data: tensor_data,
+            data: tensor_data.into(),
             shape: vec![hidden_size as i32],
             dtype: 0, // float32
             metadata: Some(serde_json::json!({

@@ -228,7 +228,7 @@ fn tap_to_runtime_data(tap: TappedActivation) -> RuntimeData {
         "turn_offset_ms": tap.turn_offset_ms,
     });
     RuntimeData::Tensor {
-        data: bytes,
+        data: bytes.into(),
         shape: vec![n_embd as i32],
         dtype: 0,
         metadata: Some(metadata),

@@ -152,7 +152,7 @@ impl AsyncStreamingNode for LlamaCppActivationNode {
         }
 
         Ok(RuntimeData::Tensor {
-            data: tensor_data,
+            data: tensor_data.into(),
             shape: vec![vector.len() as i32],
             dtype: 0,
             metadata: Some(metadata),
@@ -217,7 +217,7 @@ impl AsyncStreamingNode for LlamaCppActivationNode {
             }
 
             callback(RuntimeData::Tensor {
-                data: tensor_data,
+                data: tensor_data.into(),
                 shape: vec![vector.len() as i32],
                 dtype: 0,
                 metadata: Some(metadata),
