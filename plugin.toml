@@ -22,9 +22,9 @@
 
 [plugin]
 name        = "llama-cpp"
-version     = "0.5.0"
+version     = "0.6.0"
 language    = "rust"
-description = "llama.cpp GGUF inference nodes (generation, embedding, activation extraction, steering) — RemoteMedia SDK Path 3 loadable plugin. v0.2.0 bumps llama-cpp-4 0.2.13 → 0.3.0 for Qwen3.6 MTP support."
+description = "llama.cpp GGUF inference nodes (generation, embedding, activation extraction, steering) — RemoteMedia SDK Path 3 loadable plugin. v0.6.0 bumps llama-cpp-4 0.3 → 0.12 (llama.cpp b12388 / v1.0.0) for LFM3 / LFM3-Audio support."
 
 [rust]
 node_types    = [

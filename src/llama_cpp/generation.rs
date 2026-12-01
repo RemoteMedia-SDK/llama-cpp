@@ -482,7 +482,7 @@ fn worker_main(
     ctx_params = ctx_params.with_n_ctx(std::num::NonZeroU32::new(config.context_size));
     ctx_params = ctx_params.with_n_batch(config.batch_size);
     if config.backend.flash_attention {
-        ctx_params = ctx_params.with_flash_attention(true);
+        ctx_params = ctx_params.with_flash_attn_type(llama_cpp_4::context::params::LlamaFlashAttnType::Enabled);
     }
     if let Some(threads) = config.backend.threads {
         ctx_params = ctx_params.with_n_threads(threads as i32);
@@ -492,7 +492,11 @@ fn worker_main(
         llama_cpp_4::context::tensor_capture::TensorCapture::for_layers(&[t.layer as usize])
     });
     if let Some(cap) = tap_capture.as_mut() {
-        ctx_params = ctx_params.with_tensor_capture(cap);
+        // SAFETY: `tap_capture` is a local of this worker thread that is never
+        // moved, and `llama_ctx` (created below) is dropped explicitly before
+        // it goes out of scope. The capture is only read between `decode`
+        // calls on this same thread, never concurrently with the callback.
+        ctx_params = unsafe { ctx_params.with_tensor_capture(cap) };
     }
 
     let mut llama_ctx = match model.new_context(backend, ctx_params) {
@@ -1190,8 +1194,8 @@ fn run_turn_incremental(
     let mut chain_top_k: Vec<LlamaSampler> = Vec::new();
     let mut chain_no_top_k: Vec<LlamaSampler> = Vec::new();
     if config.repeat_penalty != 1.0 {
-        chain_top_k.push(LlamaSampler::penalties_simple(64, config.repeat_penalty));
-        chain_no_top_k.push(LlamaSampler::penalties_simple(64, config.repeat_penalty));
+        chain_top_k.push(LlamaSampler::penalties_simple(model.n_vocab(), 64, config.repeat_penalty));
+        chain_no_top_k.push(LlamaSampler::penalties_simple(model.n_vocab(), 64, config.repeat_penalty));
     }
     if config.min_p > 0.0 {
         chain_top_k.push(LlamaSampler::min_p(config.min_p, 1));

@@ -92,6 +92,36 @@ cargo build --release
 First build takes 5–10 minutes because `llama-cpp-sys-4` compiles
 several hundred MB of C/C++ + CUDA kernels.
 
+### Windows (MSVC + CUDA)
+
+Use `scripts\build-windows.bat` (arguments go straight to `cargo`):
+
+```bat
+scripts\build-windows.bat build --release
+```
+
+It enters a VS 2022 developer environment (CUDA 13.0's `nvcc` rejects
+VS 2026) and pins libclang, `nvcc` and CMake to the system LLVM, CUDA
+and CMake installs so an Anaconda `PATH` (clang 5, its own `nvcc`) can't
+break bindgen or the CUDA configure step. Paths are overridable via
+`VS2022_VCVARS`, `LLAMA_CUDA_PATH`, `LLVM_BIN` and `CMAKE`. A cold build
+takes ~1 h, mostly `ggml-cuda/argsort.cu` (CUB) under MSVC.
+
+`llama-cpp-4` 0.12.0 does not compile on MSVC as published (its
+`fit.rs` matches bindgen enum constants as `u32`; MSVC bindgen emits
+`c_int`). `vendor/llama-cpp-4` carries a two-line fix and is wired in
+via `[patch.crates-io]` — drop both once upstream ships a fix.
+
+### LFM3-Audio smoke test
+
+`examples/lfm3_smoke.rs` loads an LFM3-Audio GGUF plus its mmproj and
+runs a text turn and an ASR turn:
+
+```bat
+scripts\build-windows.bat run --release --example lfm3_smoke -- ^
+  LFM3-Audio-2B-Q4_K_M.gguf mmproj-LFM3-Audio-2B-Q8_0.gguf speech.wav
+```
+
 ## Releasing a new version
 
 **GitHub Actions cannot cut releases for this plugin.** The standard
