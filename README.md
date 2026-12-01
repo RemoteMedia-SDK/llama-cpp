@@ -199,7 +199,57 @@ cdylib (or anywhere on `LD_LIBRARY_PATH`), and dlopen the cdylib.
 - **Chat templates**: the GGUF's embedded Jinja chat template is
   rendered via [minijinja](https://crates.io/crates/minijinja) with
   `tools`, `tool_choice`, and `enable_thinking=false` kwargs so
-  Qwen3-style templates produce the `# Tools` system block.
+  Qwen3-style templates produce the `# Tools` system block. HF
+  `{% generation %}` tags are stripped first (minijinja has no such tag),
+  so templates like LFM3's compile instead of falling back to
+  llama.cpp's built-in renderer, which drops tools.
+
+### Audio in / speech out (LFM3-Audio)
+
+Point `mmproj_path` at the model's multimodal projector and
+`LlamaCppGenerationNode` accepts `RuntimeData::Audio` and can answer in
+speech:
+
+```json
+{
+  "model_path": "LFM3-Audio-2B-Q4_K_M.gguf",
+  "mmproj_path": "mmproj-LFM3-Audio-2B-Q8_0.gguf",
+  "backend": { "gpu_offload": "all" },
+  "response_mode": "mixed",
+  "temperature": 0.0
+}
+```
+
+- **Input**: each `Audio` envelope is one complete user utterance (put a
+  VAD / segmenter upstream). Any rate / channel count; it is downmixed and
+  resampled to the encoder rate (16 kHz). The clip stays in the session
+  history and is re-encoded on later turns, so follow-ups can refer to it.
+- **`response_mode`**:
+  - `text` (default): text reply. On LFM3 the audio-switch tokens are
+    biased out; with no system prompt the reply is prefilled with
+    `<think></think>` (the model card's text-chat recipe).
+  - `mixed`: voice chat — interleaved text and speech; the text stream is
+    the transcript of what is spoken. Uses the card's
+    "Respond with interleaved text and audio." system prompt (tool variant
+    when tools are advertised) unless `system_prompt` is set.
+  - `audio`: speech only. `auto`: the model chooses per turn.
+  - `tts`: speak the input text verbatim via the model's "tts" template
+    (`tts_language`, e.g. `en` / `en-gb` / `fr`; `tts_voice`:
+    `female` | `male`). No history.
+- **Output**: speech streams as mono `RuntimeData::Audio`
+  (`metadata.kind = "llm_speech"`, 24 kHz for LFM3-Audio) as frames are
+  decoded — first audio ~250 ms after the request on an RTX 4090, ~5x
+  faster than real time. `process()` (non-streaming) returns text, or the
+  whole utterance in `tts` mode.
+- **Knobs**: `audio_temperature` (default: the model's, 1.0),
+  `max_audio_steps` (text tokens + audio frames per spoken reply,
+  default 2048). Text sampling follows the usual fields; the card
+  recommends `temperature: 0`.
+- The activation tap is text-mode only.
+
+`examples/lfm3_voice_chat.rs` drives the node end to end (ASR, voice chat
+with a follow-up turn, tools, TTS) and transcribes its own speech back as
+a check.
 
 ### Multi-Token Prediction (Qwen3.6 MTP)
 

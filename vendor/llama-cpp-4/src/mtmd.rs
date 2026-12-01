@@ -2480,6 +2480,33 @@ impl MtmdAudioOutType {
     }
 }
 
+/// What a response that continues a sequence (`n_past > 0`) outputs.
+///
+/// [rm-call vendored addition] Mirrors `mtmd_helper_gen_audio_out_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MtmdAudioOutMode {
+    /// The model switches between text and audio itself.
+    #[default]
+    Auto,
+    /// Text only: audio / mixed switching tokens are biased out.
+    Text,
+    /// Audio only.
+    Audio,
+    /// Interleaved text and audio.
+    Mixed,
+}
+
+impl MtmdAudioOutMode {
+    fn as_raw(self) -> sys::mtmd_helper_gen_audio_out_mode {
+        match self {
+            Self::Auto => sys::MTMD_HELPER_GEN_AUDIO_OUT_AUTO,
+            Self::Text => sys::MTMD_HELPER_GEN_AUDIO_OUT_TEXT,
+            Self::Audio => sys::MTMD_HELPER_GEN_AUDIO_OUT_AUDIO,
+            Self::Mixed => sys::MTMD_HELPER_GEN_AUDIO_OUT_MIXED,
+        }
+    }
+}
+
 /// What to synthesize, and how.
 #[derive(Debug, Clone)]
 pub struct MtmdAudioRequest {
@@ -2497,6 +2524,21 @@ pub struct MtmdAudioRequest {
     pub seed: u32,
     /// Container for [`MtmdAudioGen::output`].
     pub out_type: MtmdAudioOutType,
+    /// [rm-call vendored addition] `> 0`: continue a sequence already holding
+    /// `n_past` positions (a chat turn evaluated by the caller), with `prompt`
+    /// as raw text appended after it. LFM3-Audio only. `0`: `prompt` is a
+    /// complete TTS prompt.
+    pub n_past: i32,
+    /// [rm-call vendored addition] Output mode when `n_past > 0`.
+    pub out_mode: MtmdAudioOutMode,
+    /// [rm-call vendored addition] Audio-frame temperature; `None` keeps the
+    /// model default.
+    pub temp: Option<f32>,
+    /// [rm-call vendored addition] Stream: [`MtmdAudioGen::output`] then
+    /// returns only the audio produced since the previous call, and must be
+    /// called after every [`MtmdAudioGen::step_gen`]. Call
+    /// [`MtmdAudioGen::flush`] once at the end before the last `output()`.
+    pub stream: bool,
 }
 
 impl MtmdAudioRequest {
@@ -2511,6 +2553,10 @@ impl MtmdAudioRequest {
             top_p: 0.9,
             seed: u32::MAX,
             out_type: MtmdAudioOutType::Wav,
+            n_past: 0,
+            out_mode: MtmdAudioOutMode::Auto,
+            temp: None,
+            stream: false,
         }
     }
 }
@@ -2608,10 +2654,15 @@ impl<'ctx> MtmdAudioGen<'ctx> {
         inp.top_p = request.top_p;
         inp.seed = request.seed;
         inp.out_type = request.out_type.as_raw();
-        // `stream` (new in b11829) requires `output()` after every `step_gen`.
-        // [`MtmdAudioGen`] collects the whole clip and reads it once, so leave
-        // it off regardless of what upstream defaults it to.
-        inp.stream = false;
+        // [rm-call vendored change] upstream hardcoded `stream = false`; the
+        // request now carries it (plus the continuation fields) so a caller
+        // can stream frames and continue an evaluated chat turn.
+        inp.stream = request.stream;
+        inp.n_past = request.n_past;
+        inp.out_mode = request.out_mode.as_raw();
+        if let Some(temp) = request.temp {
+            inp.temp = temp;
+        }
         // SAFETY: `self.ptr` is a live, non-null handle kept alive by this borrow, and the
         // remaining arguments are scalars or pointers valid for the call.
         let rc = unsafe { sys::mtmd_helper_gen_audio_set_input(self.ptr.as_ptr(), &raw const inp) };
@@ -2735,6 +2786,25 @@ impl<'ctx> MtmdAudioGen<'ctx> {
             Some(unsafe { slice::from_raw_parts(out_ptr, n_embd) }.to_vec())
         };
         Ok((state, stop))
+    }
+
+    /// Force any buffered codes (and the held-back ISTFT tail) through the
+    /// decoder. In stream mode call this once when generation has ended,
+    /// before the last [`Self::output`].
+    ///
+    /// [rm-call vendored addition] Wraps `mtmd_helper_gen_audio_flush`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MtmdError::EvalError`] on a non-zero code.
+    pub fn flush(&mut self) -> Result<()> {
+        // SAFETY: a live `&mut self` gives an exclusive, non-null generator.
+        let rc = unsafe { sys::mtmd_helper_gen_audio_flush(self.ptr.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(MtmdError::EvalError(rc))
+        }
     }
 
     /// Collect the generated audio.

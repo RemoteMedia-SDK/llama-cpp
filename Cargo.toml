@@ -73,6 +73,8 @@ tracing = "0.1"
 llama-cpp-4 = { version = "0.12.0", features = ["cuda", "mtmd"] }
 llama-cpp-sys-4 = { version = "0.12.0", features = ["cuda", "mtmd"] }
 encoding_rs = "0.8"
+# Resamples `RuntimeData::Audio` input to the mmproj audio encoder's rate.
+rubato = "0.15"
 minijinja = { version = "2", default-features = false, features = [
     "builtins",
     "loader",
@@ -82,3 +84,7 @@ minijinja = { version = "2", default-features = false, features = [
     "json",
 ] }
 minijinja-contrib = { version = "2", default-features = false, features = ["pycompat"] }
+
+[dev-dependencies]
+# Examples only: surface the node's tracing output (RUST_LOG=info|warn).
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
