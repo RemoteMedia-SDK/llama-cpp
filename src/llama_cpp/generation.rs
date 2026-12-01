@@ -9,6 +9,11 @@
 //! (`RuntimeData::Audio`, mono, decoder sample rate) alongside or instead of
 //! text. See [`ResponseMode`](super::config::ResponseMode).
 //!
+//! In `live_asr` mode the worker instead holds one streaming transcription
+//! (`MtmdAudioStream`): `Audio` frames of any size are encoded as they
+//! arrive and text deltas stream back, with an `asr_final` JSON event after
+//! each `audio_stream_flush` / `audio_stream_end` control.
+//!
 //! # Architecture
 //!
 //! llama.cpp types (`LlamaBackend`, `LlamaModel`, `LlamaContext`,
@@ -72,6 +77,8 @@ pub(crate) enum TurnEvent {
     Tap(TappedActivation),
     /// Mono PCM produced by the speech decoder since the previous event.
     Audio { samples: Vec<f32>, sample_rate: u32 },
+    /// A structured event, forwarded as `RuntimeData::Json` (e.g. `asr_final`).
+    Json(Value),
     Error(Error),
 }
 
@@ -162,6 +169,19 @@ enum WorkerRequest {
         event_tx: mpsc::Sender<TurnEvent>,
         cancel_flag: Arc<AtomicBool>,
     },
+    /// `live_asr`: one frame of a continuous audio stream.
+    StreamAudio {
+        session_id: String,
+        audio: RawAudio,
+        event_tx: mpsc::Sender<TurnEvent>,
+    },
+    /// `live_asr`: a pause (`end = false`: transcript so far, stream stays
+    /// open) or the end of the stream.
+    StreamControl {
+        session_id: String,
+        end: bool,
+        event_tx: mpsc::Sender<TurnEvent>,
+    },
     #[allow(dead_code)]
     ResetSession {
         session_id: String,
@@ -230,6 +250,59 @@ impl LlamaCppGenerationNode {
         .map_err(|_| Error::Execution("LlamaCpp worker thread is gone".into()))?;
 
         Ok(event_rx)
+    }
+
+    /// `live_asr`: route one envelope to the worker's live stream and relay
+    /// what it produces. `Audio` frames are pushed; JSON
+    /// `{"kind": "audio_stream_flush"}` pauses (the transcript so far comes
+    /// back with an `asr_final` event) and `{"kind": "audio_stream_end"}`
+    /// ends the stream.
+    async fn live_asr_request<F>(&self, data: &RuntimeData, session_id: &str, callback: &mut F) -> Result<usize, Error>
+    where
+        F: FnMut(RuntimeData) -> Result<(), Error> + Send,
+    {
+        let tx = self.worker_tx.get().ok_or_else(|| {
+            Error::Execution("LlamaCppGenerationNode worker not running — initialize() was not called".into())
+        })?;
+        let (event_tx, mut events) = mpsc::channel::<TurnEvent>(64);
+        let session_id = session_id.to_string();
+        let req = match data {
+            RuntimeData::Audio { samples, sample_rate, channels, .. } => WorkerRequest::StreamAudio {
+                session_id,
+                audio: RawAudio { samples: samples.to_vec(), sample_rate: *sample_rate, channels: *channels },
+                event_tx,
+            },
+            RuntimeData::Json(v) => match v.get("kind").and_then(Value::as_str) {
+                Some("audio_stream_flush") => WorkerRequest::StreamControl { session_id, end: false, event_tx },
+                Some("audio_stream_end") => WorkerRequest::StreamControl { session_id, end: true, event_tx },
+                _ => {
+                    return Err(Error::Execution(
+                        "live_asr takes Audio frames or JSON {\"kind\": \"audio_stream_flush\" | \"audio_stream_end\"}"
+                            .into(),
+                    ))
+                }
+            },
+            other => {
+                return Err(Error::Execution(format!(
+                    "live_asr takes Audio frames or stream controls, got {}",
+                    other.data_type()
+                )))
+            }
+        };
+        tx.send(req)
+            .await
+            .map_err(|_| Error::Execution("LlamaCpp worker thread is gone".into()))?;
+        let mut count = 0;
+        while let Some(event) = events.recv().await {
+            match event {
+                TurnEvent::Chunk(s) => callback(RuntimeData::Text(s))?,
+                TurnEvent::Json(v) => callback(RuntimeData::Json(v))?,
+                TurnEvent::Error(e) => return Err(e),
+                TurnEvent::Tap(_) | TurnEvent::Audio { .. } => continue,
+            }
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub(crate) fn fresh_chat_state(&self) -> ChatState {
@@ -334,6 +407,20 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
     /// `RuntimeData::Audio`. Use `process_streaming` to get both the text
     /// and the speech of a voice-chat reply.
     async fn process(&self, data: RuntimeData) -> Result<RuntimeData, Error> {
+        if self.config.response_mode == super::config::ResponseMode::LiveAsr {
+            // One-shot: the envelope is a whole clip — stream it, end, collect.
+            let mut text = String::new();
+            let mut collect = |rd: RuntimeData| -> Result<(), Error> {
+                if let RuntimeData::Text(s) = rd {
+                    text.push_str(&s);
+                }
+                Ok(())
+            };
+            let end = RuntimeData::Json(serde_json::json!({ "kind": "audio_stream_end" }));
+            self.live_asr_request(&data, "__inner_oneshot__", &mut collect).await?;
+            self.live_asr_request(&end, "__inner_oneshot__", &mut collect).await?;
+            return Ok(RuntimeData::Text(text));
+        }
         let input = turn_input_from(&data)?;
 
         let chat = Arc::new(Mutex::new(self.fresh_chat_state()));
@@ -354,6 +441,7 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
                     speech_rate = sample_rate;
                     speech.extend_from_slice(&samples);
                 }
+                TurnEvent::Json(_) => {}
                 TurnEvent::Error(e) => return Err(e),
             }
         }
@@ -373,6 +461,9 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
         F: FnMut(RuntimeData) -> Result<(), Error> + Send,
     {
         let session_key = session_id.as_deref().unwrap_or("__inner_oneshot__");
+        if self.config.response_mode == super::config::ResponseMode::LiveAsr {
+            return self.live_asr_request(&data, session_key, &mut callback).await;
+        }
         if let RuntimeData::Json(value) = &data {
             if value.get("kind").and_then(Value::as_str) == Some("office_scene_context") {
                 let state = value.get("state").ok_or_else(|| Error::Execution("office context requires state".into()))?.to_string();
@@ -620,7 +711,25 @@ fn worker_main(
         return;
     }
 
+    if config.response_mode == super::config::ResponseMode::LiveAsr && !template.has_asr {
+        let err = Error::Execution(
+            "response_mode \"live_asr\" needs a model with an \"asr\" chat template (e.g. LFM3-Audio)".into(),
+        );
+        let _ = init_tx.send(Err(err));
+        return;
+    }
+
     if init_tx.send(Ok(())).is_err() {
+        return;
+    }
+
+    if config.response_mode == super::config::ResponseMode::LiveAsr {
+        let mtmd_ref = mtmd.as_ref().expect("live_asr validated mmproj_path at init");
+        live_asr_loop(&mut req_rx, &config, &template, &model, &mut llama_ctx, mtmd_ref);
+        info!("llama.cpp worker: channel closed, shutting down");
+        drop(mtmd);
+        drop(llama_ctx);
+        drop(model);
         return;
     }
 
@@ -690,6 +799,11 @@ fn worker_main(
                 drop(chat_guard);
                 drop(event_tx);
             }
+            WorkerRequest::StreamAudio { event_tx, .. } | WorkerRequest::StreamControl { event_tx, .. } => {
+                let _ = event_tx.blocking_send(TurnEvent::Error(Error::Execution(
+                    "audio streaming needs response_mode \"live_asr\"".into(),
+                )));
+            }
             WorkerRequest::ResetSession {
                 session_id: req_session,
                 chat,
@@ -709,6 +823,298 @@ fn worker_main(
     drop(mtmd);
     drop(llama_ctx);
     drop(model);
+}
+
+// ---------------------------------------------------------------------------
+// live_asr: streaming transcription
+// ---------------------------------------------------------------------------
+
+/// The one live transcription stream a `live_asr` worker holds.
+struct LiveAsr<'m> {
+    session_id: String,
+    stream: llama_cpp_4::mtmd::MtmdAudioStream<'m>,
+    resampler: super::audio::StreamResampler,
+    batch: llama_cpp_4::llama_batch_ext::LlamaBatchExt,
+    sampler: llama_cpp_4::sampling::LlamaSampler,
+    last_token: Option<llama_cpp_4::token::LlamaToken>,
+    /// KV position of the next row in the current sequence.
+    n_past: i32,
+    decoder: encoding_rs::Decoder,
+    /// Transcript since the last `asr_final`.
+    pending_text: String,
+    /// A flush was requested and its transcript has not been finalized yet.
+    awaiting_final: bool,
+    /// That flush ends the stream.
+    ending: bool,
+    /// Audio pushed so far, in encoder-rate samples.
+    n_samples: u64,
+    /// Encoder sample rate.
+    rate: u32,
+    started: std::time::Instant,
+}
+
+/// Worker loop for `response_mode: live_asr`. Holds at most one live stream;
+/// audio from another session ends the current one first.
+fn live_asr_loop(
+    req_rx: &mut mpsc::Receiver<WorkerRequest>,
+    config: &LlamaCppGenerationConfig,
+    template: &ChatTemplate,
+    model: &llama_cpp_4::model::LlamaModel,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    mtmd: &llama_cpp_4::mtmd::MtmdContext,
+) {
+    let mut live: Option<LiveAsr<'_>> = None;
+
+    while let Some(req) = req_rx.blocking_recv() {
+        let (event_tx, result) = match req {
+            WorkerRequest::StreamAudio { session_id, audio, event_tx } => {
+                let sink = EventSink { tx: &event_tx };
+                let r = live_asr_push(&mut live, &session_id, &audio, config, template, model, ctx, mtmd, &sink);
+                (event_tx, r)
+            }
+            WorkerRequest::StreamControl { session_id, end, event_tx } => {
+                let sink = EventSink { tx: &event_tx };
+                let r = match live.as_mut().filter(|l| l.session_id == session_id) {
+                    // Nothing streamed (yet) for this session: nothing to finalize.
+                    None => Ok(()),
+                    Some(l) => live_asr_flush(l, end, model, ctx, &sink),
+                };
+                if end && live.as_ref().is_some_and(|l| l.session_id == session_id) {
+                    live = None;
+                }
+                (event_tx, r)
+            }
+            WorkerRequest::Generate { event_tx, .. } => (
+                event_tx,
+                Err(Error::Execution(
+                    "response_mode \"live_asr\" takes Audio frames and stream controls, not text turns".into(),
+                )),
+            ),
+            WorkerRequest::ResetSession { session_id, .. } => {
+                if live.as_ref().is_some_and(|l| l.session_id == session_id) {
+                    live = None;
+                }
+                continue;
+            }
+        };
+        if let Err(e) = result {
+            error!("llama.cpp worker: live ASR failed: {}", e);
+            live = None;
+            let _ = event_tx.blocking_send(TurnEvent::Error(e));
+        }
+    }
+    drop(live);
+}
+
+/// Push one frame into the session's stream (opening it if needed) and
+/// transcribe as far as the audio allows.
+#[allow(clippy::too_many_arguments)]
+fn live_asr_push<'m>(
+    live: &mut Option<LiveAsr<'m>>,
+    session_id: &str,
+    audio: &RawAudio,
+    config: &LlamaCppGenerationConfig,
+    template: &ChatTemplate,
+    model: &llama_cpp_4::model::LlamaModel,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    mtmd: &'m llama_cpp_4::mtmd::MtmdContext,
+    sink: &EventSink<'_>,
+) -> Result<(), Error> {
+    let rate_out = u32::try_from(mtmd.audio_sample_rate()).unwrap_or(16_000);
+
+    if let Some(l) = live.as_ref() {
+        if l.session_id != session_id {
+            warn!(
+                old = %l.session_id,
+                new = %session_id,
+                "live_asr: one stream per node; dropping the previous session's stream"
+            );
+            *live = None;
+        } else if !l.resampler.matches(audio.sample_rate, audio.channels) {
+            return Err(Error::Execution(format!(
+                "live_asr: audio format changed mid-stream ({} Hz / {} ch); end the stream first",
+                audio.sample_rate, audio.channels
+            )));
+        }
+    }
+    if live.is_none() {
+        *live = Some(open_live_asr(session_id, audio, rate_out, config, template, model, ctx, mtmd)?);
+    }
+    let l = live.as_mut().expect("opened above");
+
+    let pcm = l.resampler.push(&audio.samples)?;
+    l.n_samples += pcm.len() as u64;
+    if !l.stream.push(&pcm) {
+        return Err(Error::Execution("live_asr: the stream has ended".into()));
+    }
+    live_asr_pump(l, model, ctx, sink).map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_live_asr<'m>(
+    session_id: &str,
+    audio: &RawAudio,
+    rate_out: u32,
+    config: &LlamaCppGenerationConfig,
+    template: &ChatTemplate,
+    model: &llama_cpp_4::model::LlamaModel,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    mtmd: &'m llama_cpp_4::mtmd::MtmdContext,
+) -> Result<LiveAsr<'m>, Error> {
+    use llama_cpp_4::model::{AddBos, Special};
+    use llama_cpp_4::sampling::LlamaSampler;
+
+    // The "asr" template renders BOS itself, so tokenize it raw.
+    let prompt = template.render_asr()?;
+    let prompt_tokens = model
+        .str_to_token_with_special(&prompt, AddBos::Never, Special::Tokenize)
+        .map_err(|e| Error::Execution(format!("live_asr: tokenize asr prompt: {e}")))?;
+    let stream = llama_cpp_4::mtmd::MtmdAudioStream::new(
+        mtmd,
+        model,
+        &prompt_tokens,
+        config.stream_step_ms.map(|ms| ms as i32),
+    )
+    .map_err(|e| Error::Execution(format!("live_asr: open stream: {e}")))?;
+
+    // Transcription is greedy, under the stream's bias (keeps LFM3 in
+    // live-ASR text: no mode switches, no end of turn).
+    let bias = mtmd.audio_stream_logit_bias(model);
+    let mut chain = Vec::new();
+    if !bias.is_empty() {
+        chain.push(LlamaSampler::logit_bias(model.n_vocab(), &bias));
+    }
+    chain.push(LlamaSampler::greedy());
+
+    ctx.clear_kv_cache();
+    info!(session = %session_id, rate_in = audio.sample_rate, channels = audio.channels, "live_asr: stream opened");
+    Ok(LiveAsr {
+        session_id: session_id.to_string(),
+        stream,
+        resampler: super::audio::StreamResampler::new(audio.sample_rate, audio.channels, rate_out)?,
+        batch: llama_cpp_4::llama_batch_ext::LlamaBatchExt::new(ctx)
+            .map_err(|e| Error::Execution(format!("live_asr: batch: {e}")))?,
+        sampler: LlamaSampler::chain_simple(chain),
+        last_token: None,
+        n_past: 0,
+        decoder: encoding_rs::UTF_8.new_decoder(),
+        pending_text: String::new(),
+        awaiting_final: false,
+        ending: false,
+        n_samples: 0,
+        rate: rate_out,
+        started: std::time::Instant::now(),
+    })
+}
+
+/// A pause (`end = false`) or the end of the stream: flush the resampler
+/// and the encoder, transcribe everything, and emit `asr_final`.
+fn live_asr_flush(
+    l: &mut LiveAsr<'_>,
+    end: bool,
+    model: &llama_cpp_4::model::LlamaModel,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    sink: &EventSink<'_>,
+) -> Result<(), Error> {
+    if end {
+        let tail = l.resampler.finish()?;
+        l.n_samples += tail.len() as u64;
+        l.stream.push(&tail);
+    }
+    l.stream.flush(end);
+    l.awaiting_final = true;
+    l.ending = end;
+    let ended = live_asr_pump(l, model, ctx, sink)?;
+    if end && !ended {
+        warn!("live_asr: stream did not report its end after the final flush");
+    }
+    Ok(())
+}
+
+/// Step the stream until it needs more audio or ends; decode its rows,
+/// sample the transcript, stream text deltas. Returns `true` once ended.
+fn live_asr_pump(
+    l: &mut LiveAsr<'_>,
+    model: &llama_cpp_4::model::LlamaModel,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    sink: &EventSink<'_>,
+) -> Result<bool, Error> {
+    use llama_cpp_4::llama_batch_ext::LlamaProcessType;
+    use llama_cpp_4::llama_batch_ext::EmbeddingRows;
+    use llama_cpp_4::mtmd::MtmdStreamStep;
+
+    loop {
+        let step = l
+            .stream
+            .step(l.last_token)
+            .map_err(|e| Error::Execution(format!("live_asr: stream step: {e}")))?;
+        // `step` folds the previous token in, which is what completes a
+        // flushed chunk's text.
+        if l.awaiting_final && l.stream.n_rows() >= l.stream.n_rows_flushed() {
+            emit_asr_final(l, l.ending, sink)?;
+        }
+        let n = match step {
+            MtmdStreamStep::NeedAudio => return Ok(false),
+            MtmdStreamStep::Ended => {
+                // Normally the closing flush already produced the final.
+                if l.awaiting_final || !l.pending_text.is_empty() {
+                    emit_asr_final(l, true, sink)?;
+                }
+                return Ok(true);
+            }
+            MtmdStreamStep::Rows(n) => n,
+        };
+
+        if l.stream.is_seq_start() {
+            ctx.clear_kv_cache();
+            l.n_past = 0;
+        }
+        let width = l.stream.n_embd();
+        let rows = l.stream.rows();
+        l.batch.clear();
+        for i in 0..n {
+            let row = EmbeddingRows::row(&rows[i * width..(i + 1) * width]);
+            let entry = l
+                .batch
+                .add_embedding(row, 0)
+                .map_err(|e| Error::Execution(format!("live_asr: batch add: {e}")))?;
+            l.batch
+                .set_pos(entry, l.n_past)
+                .map_err(|e| Error::Execution(format!("live_asr: batch pos: {e}")))?;
+            l.batch
+                .set_output(entry, i == n - 1)
+                .map_err(|e| Error::Execution(format!("live_asr: batch output: {e}")))?;
+            l.n_past += 1;
+        }
+        ctx.process(&mut l.batch, LlamaProcessType::Decode)
+            .map_err(|e| Error::Execution(format!("live_asr: decode: {e}")))?;
+
+        let token = l.sampler.sample(ctx, -1);
+        l.last_token = Some(token);
+        // Pad / word-boundary / chunk tokens are control tokens: hidden.
+        let bytes = visible_piece(model, token)?;
+        if !bytes.is_empty() {
+            let mut piece = String::with_capacity(bytes.len() + 4);
+            let _ = l.decoder.decode_to_string(&bytes, &mut piece, false);
+            if !piece.is_empty() {
+                l.pending_text.push_str(&piece);
+                sink.chunk(piece)?;
+            }
+        }
+    }
+}
+
+fn emit_asr_final(l: &mut LiveAsr<'_>, end: bool, sink: &EventSink<'_>) -> Result<(), Error> {
+    l.awaiting_final = false;
+    let text = std::mem::take(&mut l.pending_text);
+    let audio_ms = l.n_samples * 1000 / u64::from(l.rate.max(1));
+    sink.send(TurnEvent::Json(serde_json::json!({
+        "kind": "asr_final",
+        "text": text.trim(),
+        "end": end,
+        "audio_ms": audio_ms,
+        "elapsed_ms": l.started.elapsed().as_millis() as u64,
+    })))
 }
 
 /// Load the mmproj and check it can serve `config.response_mode`.
@@ -742,6 +1148,11 @@ fn load_mtmd(
         return Err(Error::Execution(format!(
             "response_mode {:?} needs an mmproj with an audio-generation pipeline; {path} has none",
             config.response_mode
+        )));
+    }
+    if config.response_mode == super::config::ResponseMode::LiveAsr && !mtmd.supports_audio_stream() {
+        return Err(Error::Execution(format!(
+            "response_mode LiveAsr needs an mmproj with streaming audio input; {path} has none"
         )));
     }
     Ok(mtmd)
@@ -810,6 +1221,8 @@ struct ChatTemplate {
     has_template: bool,
     /// The model's named "tts" template (LFM3-Audio), for `tts` mode.
     has_tts: bool,
+    /// The model's named "asr" template (LFM3-Audio), for `live_asr` mode.
+    has_asr: bool,
     /// BOS as text, for templates whose output is tokenized without adding
     /// special tokens (the speech pipeline tokenizes the "tts" prompt raw).
     bos_text: String,
@@ -878,17 +1291,19 @@ impl ChatTemplate {
             }
         };
 
-        // Absent on most models; only `tts` mode needs it.
-        let has_tts = match model.chat_template(Some("tts")) {
-            Ok(s) if !s.is_empty() => match env.add_template_owned("tts", s.to_string()) {
+        // Absent on most models; only `tts` / `live_asr` modes need them.
+        let mut named = |name: &'static str| match model.chat_template(Some(name)) {
+            Ok(s) if !s.is_empty() => match env.add_template_owned(name, s.to_string()) {
                 Ok(()) => true,
                 Err(e) => {
-                    tracing::warn!(error = %e, "ChatTemplate: failed to compile the \"tts\" template");
+                    tracing::warn!(error = %e, "ChatTemplate: failed to compile the \"{name}\" template");
                     false
                 }
             },
             _ => false,
         };
+        let has_tts = named("tts");
+        let has_asr = named("asr");
 
         let bos_text = if model.add_bos_token() {
             model
@@ -898,7 +1313,22 @@ impl ChatTemplate {
             String::new()
         };
 
-        Self { env, has_template, has_tts, bos_text }
+        Self { env, has_template, has_tts, has_asr, bos_text }
+    }
+
+    /// Render the model's "asr" template (the prompt that opens a live
+    /// transcription stream).
+    fn render_asr(&self) -> Result<String, Error> {
+        let tmpl = self
+            .env
+            .get_template("asr")
+            .map_err(|e| Error::Execution(format!("asr template: {e}")))?;
+        tmpl.render(minijinja::context! {
+            messages => Vec::<serde_json::Value>::new(),
+            bos_token => self.bos_text.as_str(),
+            add_generation_prompt => true,
+        })
+        .map_err(|e| Error::Execution(format!("asr template render: {e}")))
     }
 
     /// Render the model's "tts" template for `text`.
@@ -1263,6 +1693,10 @@ where
             }
             TurnEvent::Audio { samples, sample_rate } => {
                 callback(audio_to_runtime_data(samples, sample_rate))?;
+                count += 1;
+            }
+            TurnEvent::Json(v) => {
+                callback(RuntimeData::Json(v))?;
                 count += 1;
             }
             TurnEvent::Error(e) => {

@@ -140,6 +140,10 @@ pub struct LlamaCppGenerationConfig {
 
     /// `tts` mode: voice for the model's "tts" template (`female` | `male`).
     pub tts_voice: Option<String>,
+
+    /// `live_asr` mode: audio per encoder call in ms (`None` = the model's
+    /// own chunking; LFM3-Audio live ASR uses 0.96 s chunks regardless).
+    pub stream_step_ms: Option<u32>,
 }
 
 /// How `LlamaCppGenerationNode` produces a reply.
@@ -164,10 +168,23 @@ pub enum ResponseMode {
     /// Text-to-speech: speak the input text verbatim through the model's
     /// "tts" chat template (`tts_language`, `tts_voice`). No chat history.
     Tts,
+    /// Streaming transcription: `RuntimeData::Audio` frames of any size are
+    /// fed to the encoder as they arrive and the transcript streams out as
+    /// text deltas, plus an `asr_final` JSON event after each
+    /// `audio_stream_flush` / `audio_stream_end` control. Needs an mmproj
+    /// with audio-stream support (LFM3-Audio). One live stream per node.
+    LiveAsr,
 }
 
 impl ResponseMode {
+    /// Produces speech (needs the mmproj's audio-generation pipeline and a
+    /// context with embeddings).
     pub fn speaks(self) -> bool {
+        matches!(self, Self::Mixed | Self::Audio | Self::Auto | Self::Tts)
+    }
+
+    /// Needs `mmproj_path`.
+    pub fn needs_mmproj(self) -> bool {
         !matches!(self, Self::Text)
     }
 }
@@ -217,6 +234,7 @@ impl Default for LlamaCppGenerationConfig {
             max_audio_steps: 2048,
             tts_language: None,
             tts_voice: None,
+            stream_step_ms: None,
         }
     }
 }
@@ -236,13 +254,13 @@ impl LlamaCppGenerationConfig {
         if self.temperature < 0.0 {
             return Err("temperature must be >= 0".to_string());
         }
-        if self.response_mode.speaks() && self.mmproj_path.as_deref().unwrap_or("").is_empty() {
+        if self.response_mode.needs_mmproj() && self.mmproj_path.as_deref().unwrap_or("").is_empty() {
             return Err(format!(
-                "response_mode {:?} needs mmproj_path (an audio-generation projector)",
+                "response_mode {:?} needs mmproj_path (an audio projector)",
                 self.response_mode
             ));
         }
-        if self.response_mode.speaks() && self.activation_tap.is_some() {
+        if self.response_mode != ResponseMode::Text && self.activation_tap.is_some() {
             return Err("activation_tap is only supported with response_mode \"text\"".to_string());
         }
         if self.audio_temperature.is_some_and(|t| t < 0.0) {

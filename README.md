@@ -236,6 +236,7 @@ speech:
   - `tts`: speak the input text verbatim via the model's "tts" template
     (`tts_language`, e.g. `en` / `en-gb` / `fr`; `tts_voice`:
     `female` | `male`). No history.
+  - `live_asr`: streaming transcription — see below.
 - **Output**: speech streams as mono `RuntimeData::Audio`
   (`metadata.kind = "llm_speech"`, 24 kHz for LFM3-Audio) as frames are
   decoded — first audio ~250 ms after the request on an RTX 4090, ~5x
@@ -250,6 +251,39 @@ speech:
 `examples/lfm3_voice_chat.rs` drives the node end to end (ASR, voice chat
 with a follow-up turn, tools, TTS) and transcribes its own speech back as
 a check.
+
+#### Streaming transcription (`response_mode: "live_asr"`)
+
+Feeds the audio encoder as audio arrives (llama.cpp's experimental
+`mtmd_audio_stream_*` API, opened with the model's "asr" template), so
+no VAD is needed to cut utterances and text streams out mid-sentence:
+
+- **Input**: `RuntimeData::Audio` frames of any size / rate / channel
+  count (resampled with a stateful resampler, so frame boundaries are
+  seamless), plus JSON controls:
+  `{"kind": "audio_stream_flush"}` — a pause: transcribe everything so
+  far, stream stays open; `{"kind": "audio_stream_end"}` — end the
+  stream (the next frame opens a new one).
+- **Output**: transcript text deltas as `RuntimeData::Text` while audio is
+  still arriving (LFM3 transcribes in 0.96 s chunks), and after each
+  flush / end a `RuntimeData::Json`
+  `{"kind": "asr_final", "text": …, "end": bool, "audio_ms": …, "elapsed_ms": …}`
+  holding the text since the previous final.
+- **Behaviour**: greedy decoding under the stream's logit bias; the model
+  restarts its context every 30 s of audio by itself (tested past it).
+  `stream_step_ms` overrides the encoder step for models that honour it.
+  `process()` treats one envelope as a whole clip (stream + end) and
+  returns the text.
+- **Limits**: one live stream per node — frames from a different session
+  end the current stream. Changing the input rate / channels mid-stream
+  is an error; end the stream first.
+- Measured on an RTX 4090 with 20 ms real-time frames: first words ~1 s
+  into the audio, a pause's final ~10 ms after the flush, the closing
+  final ~30–130 ms after the last frame; 35 s of audio fed as fast as
+  possible transcribes in 2.5–4 s.
+
+`examples/lfm3_live_asr.rs` runs these cases (real-time with a pause, a
+35 s stream, one-shot).
 
 ### Multi-Token Prediction (Qwen3.6 MTP)
 
