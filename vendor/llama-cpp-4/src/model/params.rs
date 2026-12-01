@@ -314,6 +314,16 @@ impl LlamaModelParams {
         self
     }
 
+    /// Keep the whole model on the [`main GPU`](Self::with_main_gpu) instead
+    /// of splitting layers across every visible device (llama.cpp's default).
+    ///
+    /// [rm-call vendored addition] Sets `split_mode = LLAMA_SPLIT_MODE_NONE`.
+    #[must_use]
+    pub fn with_single_gpu(mut self) -> Self {
+        self.params.split_mode = llama_cpp_sys_4::LLAMA_SPLIT_MODE_NONE;
+        self
+    }
+
     /// sets `vocab_only`
     #[must_use]
     pub fn with_vocab_only(mut self, vocab_only: bool) -> Self {

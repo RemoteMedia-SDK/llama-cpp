@@ -179,6 +179,27 @@ impl Default for MtmdContextParams {
 }
 
 impl MtmdContextParams {
+    /// Run the projector on the ggml backend device named `name` (e.g.
+    /// `"CUDA1"`); the default is mtmd's own choice.
+    ///
+    /// [rm-call vendored addition] Looks the device up with
+    /// `ggml_backend_dev_by_name`.
+    ///
+    /// # Errors
+    ///
+    /// [`MtmdError::ContextCreateFailed`] if no device has that name.
+    pub fn device_by_name(mut self, name: &str) -> Result<Self> {
+        let c_name = CString::new(name)?;
+        // SAFETY: `c_name` is a live NUL-terminated string for the call; the
+        // returned handle is a static registry entry (or null).
+        let dev = unsafe { sys::ggml_backend_dev_by_name(c_name.as_ptr()) };
+        if dev.is_null() {
+            return Err(MtmdError::ContextCreateFailed);
+        }
+        self.params.device = dev;
+        Ok(self)
+    }
+
     /// Whether to run the vision/audio encoder on the GPU (default: `true`).
     #[must_use]
     pub fn use_gpu(mut self, v: bool) -> Self {

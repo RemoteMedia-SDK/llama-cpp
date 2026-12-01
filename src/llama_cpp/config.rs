@@ -45,6 +45,10 @@ pub struct LlamaBackendConfig {
     pub threads: Option<u32>,
     /// Number of threads for the background I/O thread. `0` = auto.
     pub threads_batch: Option<u32>,
+    /// Keep the model (and the mmproj) on this CUDA device instead of
+    /// splitting layers across every visible GPU. `None` = llama.cpp's
+    /// default split.
+    pub main_gpu: Option<i32>,
 }
 
 impl Default for LlamaBackendConfig {
@@ -55,6 +59,7 @@ impl Default for LlamaBackendConfig {
             flash_attention: false,
             threads: None,
             threads_batch: None,
+            main_gpu: None,
         }
     }
 }
@@ -162,6 +167,13 @@ pub struct LlamaCppGenerationConfig {
     /// Barge-in: spacing of the rollback points taken while a reply is
     /// spoken, i.e. the granularity of "what was heard".
     pub barge_in_checkpoint_ms: u64,
+
+    /// Time from the node emitting speech to the listener hearing it (lip
+    /// sync, rendering, encoding, network). When set, a spoken reply's
+    /// `<|text_end|>` is held until its audio has played out — so a turn
+    /// coordinator stays in its speaking phase (and treats user speech as
+    /// barge-in) until then — and barge-in "heard" estimates subtract it.
+    pub playout_latency_ms: Option<u64>,
 }
 
 /// How audio input forms user turns (chat / speech response modes).
@@ -270,6 +282,7 @@ impl Default for LlamaCppGenerationConfig {
             audio_turns: AudioTurns::Clip,
             barge_in_keep_min_ms: 2000,
             barge_in_checkpoint_ms: 1000,
+            playout_latency_ms: None,
         }
     }
 }

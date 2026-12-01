@@ -91,10 +91,70 @@ pub(crate) enum TurnEvent {
     Audio { samples: Vec<f32>, sample_rate: u32 },
     /// A structured event, forwarded as `RuntimeData::Json` (e.g. `asr_final`).
     Json(Value),
+    /// The reply is complete. The node side emits `<|text_end|>` for it as a
+    /// chunk of its own (never split by the tool-call stripper), after the
+    /// reply's audio has played out when `playout_latency_ms` is set.
+    End { playout: Option<Playout> },
     Error(Error),
 }
 
-fn audio_to_runtime_data(samples: Vec<f32>, sample_rate: u32) -> RuntimeData {
+/// When a spoken reply started reaching the listener, and how long it is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Playout {
+    pub first_audio_at: std::time::Instant,
+    pub audio_ms: u64,
+}
+
+/// A session's speech timeline, in the convention the TTS-path nodes
+/// (Audio2Face, the resamplers, cc-render) share with Kokoro:
+/// `speech_epoch` counts coordinator barge-ins, and `pts_us` is content time
+/// since the last one — the start of each chunk, or the end for
+/// `speech_end`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SpeechClock {
+    epoch: u64,
+    samples: u64,
+    rate: u32,
+}
+
+impl SpeechClock {
+    fn pts_us(&self) -> u64 {
+        if self.rate == 0 {
+            0
+        } else {
+            self.samples * 1_000_000 / u64::from(self.rate)
+        }
+    }
+
+    /// Metadata for a chunk of `n` samples at `rate`; advances the clock.
+    fn stamp(&mut self, n: usize, rate: u32) -> Value {
+        if self.rate != 0 && rate != 0 && rate != self.rate {
+            self.samples = self.samples * u64::from(rate) / u64::from(self.rate);
+        }
+        self.rate = rate;
+        let meta = serde_json::json!({
+            "kind": "llm_speech",
+            "speech_epoch": self.epoch,
+            "pts_us": self.pts_us(),
+        });
+        self.samples += n as u64;
+        meta
+    }
+
+    fn speech_end(&self) -> Value {
+        serde_json::json!({ "kind": "speech_end", "speech_epoch": self.epoch, "pts_us": self.pts_us() })
+    }
+
+    /// A coordinator barge-in: downstream speech nodes start a new epoch.
+    fn barge(&mut self) {
+        self.epoch += 1;
+        self.samples = 0;
+    }
+}
+
+pub(crate) type SpeechClocks = Mutex<HashMap<String, SpeechClock>>;
+
+fn audio_to_runtime_data(samples: Vec<f32>, sample_rate: u32, metadata: Value) -> RuntimeData {
     RuntimeData::Audio {
         samples: samples.into(),
         sample_rate,
@@ -102,7 +162,7 @@ fn audio_to_runtime_data(samples: Vec<f32>, sample_rate: u32) -> RuntimeData {
         stream_id: None,
         timestamp_us: None,
         arrival_ts_us: None,
-        metadata: Some(serde_json::json!({ "kind": "llm_speech" })),
+        metadata: Some(metadata),
     }
 }
 
@@ -233,6 +293,7 @@ pub struct LlamaCppGenerationNode {
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<ChatState>>>>>,
     interrupts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     office_context: Mutex<HashMap<String, String>>,
+    speech: SpeechClocks,
 }
 
 impl LlamaCppGenerationNode {
@@ -247,6 +308,7 @@ impl LlamaCppGenerationNode {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             interrupts: Arc::new(Mutex::new(HashMap::new())),
             office_context: Mutex::new(HashMap::new()),
+            speech: Mutex::new(HashMap::new()),
         })
     }
 
@@ -335,7 +397,7 @@ impl LlamaCppGenerationNode {
                 TurnEvent::Chunk(s) => callback(RuntimeData::Text(s))?,
                 TurnEvent::Json(v) => callback(RuntimeData::Json(v))?,
                 TurnEvent::Error(e) => return Err(e),
-                TurnEvent::Tap(_) | TurnEvent::Audio { .. } => continue,
+                TurnEvent::Tap(_) | TurnEvent::Audio { .. } | TurnEvent::End { .. } => continue,
             }
             count += 1;
         }
@@ -551,12 +613,12 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
                     speech_rate = sample_rate;
                     speech.extend_from_slice(&samples);
                 }
-                TurnEvent::Json(_) => {}
+                TurnEvent::Json(_) | TurnEvent::End { .. } => {}
                 TurnEvent::Error(e) => return Err(e),
             }
         }
         if self.config.response_mode == super::config::ResponseMode::Tts {
-            return Ok(audio_to_runtime_data(speech, speech_rate));
+            return Ok(audio_to_runtime_data(speech, speech_rate, serde_json::json!({ "kind": "llm_speech" })));
         }
         Ok(RuntimeData::Text(joined))
     }
@@ -667,6 +729,11 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
             &registry,
             TEXT_CHANNEL_DEFAULT,
             &mut callback,
+            SpeechOut {
+                clocks: &self.speech,
+                session: session_key,
+                playout_latency_ms: self.config.playout_latency_ms,
+            },
         )
         .await?;
         // An interrupted reply is resolved by the worker's barge-in handling
@@ -677,8 +744,28 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
     async fn process_control_message(
         &self,
         message: RuntimeData,
-        _session_id: Option<String>,
+        session_id: Option<String>,
     ) -> Result<bool, Error> {
+        // A turn coordinator's barge-in arrives on the `barge_in` aux port
+        // (`{"__aux_port__": "barge_in", "payload": ...}`), after the host has
+        // already dropped the in-flight call. Start a new speech epoch —
+        // in step with the downstream speech nodes, which receive the same
+        // barge — and resolve the interrupted reply (keep what was heard or
+        // roll it back).
+        if let RuntimeData::Json(value) = &message {
+            if value.get("__aux_port__").and_then(Value::as_str) == Some("barge_in") {
+                let session = session_id.as_deref().unwrap_or("__inner_oneshot__");
+                self.speech
+                    .lock()
+                    .unwrap()
+                    .entry(session.to_string())
+                    .or_default()
+                    .barge();
+                info!(session = %session, "LlamaCppGenerationNode: barge-in from the coordinator");
+                self.barge_in(session, None, false).await?;
+                return Ok(true);
+            }
+        }
         if let RuntimeData::ControlMessage { message_type, .. } = &message {
             if let ControlMessageType::CancelSpeculation { .. } = message_type {
                 debug!("Received cancel speculation message for LlamaCpp generation");
@@ -851,7 +938,12 @@ fn worker_main(
         n_gpu_layers,
         "llama.cpp worker: loading model (this may take 30-60 s for large GGUF files)"
     );
-    let model_params = LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers);
+    let mut model_params = LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers);
+    if let Some(gpu) = config.backend.main_gpu {
+        // The whole model on one device (llama.cpp splits layers across all
+        // visible GPUs by default).
+        model_params = model_params.with_main_gpu(gpu).with_single_gpu();
+    }
 
     let model = match LlamaModel::load_from_file(backend, &config.model_path, &model_params) {
         Ok(m) => m,
@@ -1017,7 +1109,7 @@ fn handle_request<'a>(
                 return;
             }
             let slot = slots.get(&session_id, ctx);
-            let sink = EventSink { tx: &event_tx };
+            let sink = EventSink::new(&event_tx);
             let result = run_turn_incremental(
                 env,
                 slot,
@@ -1079,7 +1171,7 @@ fn handle_request<'a>(
                 return;
             }
             let slot = slots.get(&session_id, ctx);
-            let sink = EventSink { tx: &event_tx };
+            let sink = EventSink::new(&event_tx);
             if let Err(e) = super::live_asr::push(env, slot, ctx, &audio, &sink) {
                 error!(session = %session_id, "llama.cpp worker: live ASR failed: {}", e);
                 slot.state.live = None;
@@ -1090,7 +1182,7 @@ fn handle_request<'a>(
             let Some(slot) = slots.get_existing(&session_id) else {
                 return; // nothing streamed for this session: nothing to finalize
             };
-            let sink = EventSink { tx: &event_tx };
+            let sink = EventSink::new(&event_tx);
             if let Err(e) = super::live_asr::control(env, slot, ctx, end, &sink) {
                 error!(session = %session_id, "llama.cpp worker: live ASR failed: {}", e);
                 slot.state.live = None;
@@ -1174,8 +1266,10 @@ fn resolve_barge_in(
     }
 
     let heard = heard_override.unwrap_or_else(|| {
-        rec.first_output_at
-            .map_or(0, |t| at.saturating_duration_since(t).as_millis() as u64)
+        let since_first = rec
+            .first_output_at
+            .map_or(0, |t| at.saturating_duration_since(t).as_millis() as u64);
+        since_first.saturating_sub(env.config.playout_latency_ms.unwrap_or(0))
     });
     let total = rec.spoke.then(|| rec.ms(rec.audio_samples));
     let heard = total.map_or(heard, |t| heard.min(t));
@@ -1272,6 +1366,13 @@ fn load_mtmd(
     let t = Instant::now();
     let use_gpu = config.backend.gpu_offload != super::config::GpuOffload::None;
     let mut params = MtmdContextParams::default().use_gpu(use_gpu).print_timings(false);
+    if let (true, Some(gpu)) = (use_gpu, config.backend.main_gpu) {
+        // The projector (audio encoder, speech decoder) beside the model.
+        let name = format!("CUDA{gpu}");
+        params = params
+            .device_by_name(&name)
+            .map_err(|_| Error::Execution(format!("mmproj: no ggml device named {name}")))?;
+    }
     if let Some(threads) = config.backend.threads {
         params = params.n_threads(threads as i32);
     }
@@ -1825,11 +1926,21 @@ impl ToolCallStripper {
 /// exposed to plugins, so this version just dispatches synchronously
 /// on the streaming callback and relies on the universal future-drop
 /// cancellation pathway to bound the in-flight window.
+/// Where the reply's speech goes: the session's speech clock (stamps each
+/// chunk, `speech_end` after the reply) and the playout hold.
+struct SpeechOut<'a> {
+    clocks: &'a SpeechClocks,
+    session: &'a str,
+    playout_latency_ms: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_events_with_tool_dispatch<F>(
     mut events: mpsc::Receiver<TurnEvent>,
     tool_registry: &[ToolSpec],
     output_channel: &str,
     callback: &mut F,
+    speech: SpeechOut<'_>,
 ) -> Result<usize, Error>
 where
     F: FnMut(RuntimeData) -> Result<(), Error> + Send,
@@ -1840,6 +1951,7 @@ where
     let mut call_idx = 0usize;
     let mut stripper = ToolCallStripper::new();
     let mut empty_registry_warned = false;
+    let mut spoke = false;
 
     while let Some(event) = events.recv().await {
         match event {
@@ -1879,11 +1991,60 @@ where
                 count += 1;
             }
             TurnEvent::Audio { samples, sample_rate } => {
-                callback(audio_to_runtime_data(samples, sample_rate))?;
+                let meta = speech
+                    .clocks
+                    .lock()
+                    .unwrap()
+                    .entry(speech.session.to_string())
+                    .or_default()
+                    .stamp(samples.len(), sample_rate);
+                spoke = true;
+                callback(audio_to_runtime_data(samples, sample_rate, meta))?;
                 count += 1;
             }
             TurnEvent::Json(v) => {
                 callback(RuntimeData::Json(v))?;
+                count += 1;
+            }
+            TurnEvent::End { playout } => {
+                // Everything before the sentinel goes out first: held-back
+                // text and any tool call completed at the very end.
+                if let Some(text) = stripper.flush() {
+                    callback(RuntimeData::Text(text))?;
+                    count += 1;
+                }
+                for call in stripper.take_calls() {
+                    let accum = ToolCallAccum {
+                        id: format!("call_{}", call_idx),
+                        name: call.name,
+                        arguments: call.arguments_json,
+                    };
+                    call_idx += 1;
+                    let mut wrapped = |rd: RuntimeData| -> Result<(), Error> {
+                        count += 1;
+                        callback(rd)
+                    };
+                    dispatch_tool_call(tool_registry, &accum, output_channel, &mut wrapped)?;
+                }
+                if spoke {
+                    let end = speech
+                        .clocks
+                        .lock()
+                        .unwrap()
+                        .entry(speech.session.to_string())
+                        .or_default()
+                        .speech_end();
+                    callback(RuntimeData::Json(end))?;
+                    count += 1;
+                }
+                // Keep the turn open while the reply plays: a coordinator
+                // treats speech during it as barge-in (which cancels this
+                // wait along with the call).
+                if let (Some(latency), Some(p)) = (speech.playout_latency_ms, playout) {
+                    let done = p.first_audio_at + std::time::Duration::from_millis(latency + p.audio_ms);
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(done)).await;
+                }
+                callback(RuntimeData::Text("<|text_end|>".to_string()))?;
                 count += 1;
             }
             TurnEvent::Error(e) => {
@@ -1939,13 +2100,27 @@ pub(crate) fn visible_piece(model: &llama_cpp_4::model::LlamaModel, token: llama
 /// Worker-side handle on a turn's event channel.
 pub(crate) struct EventSink<'a> {
     tx: &'a mpsc::Sender<TurnEvent>,
+    closed: std::cell::Cell<bool>,
 }
 
-impl EventSink<'_> {
+impl<'a> EventSink<'a> {
+    pub(crate) fn new(tx: &'a mpsc::Sender<TurnEvent>) -> Self {
+        Self { tx, closed: std::cell::Cell::new(false) }
+    }
+
+    /// The caller went away (the host dropped the call, e.g. on a
+    /// coordinator barge-in). Treated like a cancellation: the turn winds
+    /// down and its state is kept for the barge-in that follows.
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.get()
+    }
+
     pub(crate) fn send(&self, ev: TurnEvent) -> Result<(), Error> {
-        self.tx
-            .blocking_send(ev)
-            .map_err(|_| Error::Execution("LlamaCpp client dropped event channel".into()))
+        if !self.closed.get() && self.tx.blocking_send(ev).is_err() {
+            debug!("llama.cpp worker: event channel dropped; winding the turn down");
+            self.closed.set(true);
+        }
+        Ok(())
     }
     pub(crate) fn chunk(&self, s: String) -> Result<(), Error> {
         self.send(TurnEvent::Chunk(s))
@@ -2089,7 +2264,7 @@ fn run_turn_incremental<'a>(
         }
         slot.reset(ctx);
         let reply = speak_tts(env, ctx, seq, &input.text, sink, cancel_flag)?;
-        sink.chunk("<|text_end|>".to_string())?;
+        sink.send(TurnEvent::End { playout: None })?;
         return Ok(TurnStats { n_decoded: 0, n_reused: 0, n_response_tokens: reply.n_steps, prefill_ms: 0, first_output_ms: None });
     }
     if !input.stream_end && slot.state.open_turn.is_some() {
@@ -2172,11 +2347,15 @@ fn run_turn_incremental<'a>(
         sample_text_reply(env, ctx, seq, pos, &suppress, tap_capture, turn_started, sink, cancel_flag, &mut rec)?
     };
 
-    // End-of-response sentinel.
-    sink.chunk("<|text_end|>".to_string())?;
+    // End of the reply (the node side turns it into `<|text_end|>`).
+    let playout = match (reply.spoke, rec.first_output_at) {
+        (true, Some(first_audio_at)) => Some(Playout { first_audio_at, audio_ms: rec.ms(rec.audio_samples) }),
+        _ => None,
+    };
+    sink.send(TurnEvent::End { playout })?;
 
     rec.text = reply.text.clone();
-    if cancel_flag.load(Ordering::Relaxed) {
+    if cancel_flag.load(Ordering::Relaxed) || sink.closed() {
         // Interrupted: the barge-in handler decides what of it to keep.
         info!(spoke = reply.spoke, "llama.cpp worker: reply interrupted");
     } else if !reply.text.is_empty() || reply.spoke {
@@ -2275,7 +2454,7 @@ fn sample_text_reply(
     let mut n_tokens: u32 = 0;
 
     for _ in 0..config.max_tokens {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if cancel_flag.load(Ordering::Relaxed) || sink.closed() {
             tracing::info!("Generation turn cancelled mid-flight!");
             break;
         }
@@ -2421,7 +2600,7 @@ fn run_speech(
     };
 
     loop {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if cancel_flag.load(Ordering::Relaxed) || sink.closed() {
             tracing::info!("Speech turn cancelled mid-flight!");
             break;
         }
@@ -2478,7 +2657,7 @@ fn run_speech(
     }
 
     // A cancelled (barged-in) reply sends nothing more, not even the tail.
-    if !cancel_flag.load(Ordering::Relaxed) {
+    if !cancel_flag.load(Ordering::Relaxed) && !sink.closed() {
         gen.flush().map_err(|e| mtmd_err("flush", e))?;
         drain(&mut gen, ctx, out.text.len(), &mut rec)?;
     }
@@ -2564,5 +2743,103 @@ impl StatefulConversationBackend for LlamaCppGenerationNode {
             self.barge_in(session_id, None, false).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_clock_follows_kokoro_convention() {
+        let mut c = SpeechClock::default();
+        // pts_us is the start of each chunk.
+        assert_eq!(c.stamp(2400, 24_000)["pts_us"], 0);
+        assert_eq!(c.stamp(2400, 24_000)["pts_us"], 100_000);
+        // speech_end carries the end of the content.
+        let end = c.speech_end();
+        assert_eq!(end["kind"], "speech_end");
+        assert_eq!(end["pts_us"], 200_000);
+        assert_eq!(end["speech_epoch"], 0);
+        // The next reply continues the timeline (only a barge resets it).
+        assert_eq!(c.stamp(2400, 24_000)["pts_us"], 200_000);
+        c.barge();
+        let m = c.stamp(2400, 24_000);
+        assert_eq!(m["pts_us"], 0);
+        assert_eq!(m["speech_epoch"], 1);
+        assert_eq!(m["kind"], "llm_speech");
+    }
+
+    async fn run_stream(events: Vec<TurnEvent>, latency: Option<u64>) -> Vec<(std::time::Duration, RuntimeData)> {
+        let (tx, rx) = mpsc::channel(64);
+        for e in events {
+            tx.send(e).await.unwrap();
+        }
+        drop(tx);
+        let clocks: SpeechClocks = Mutex::new(HashMap::new());
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::new();
+        let mut cb = |rd: RuntimeData| -> Result<(), Error> {
+            out.push((t0.elapsed(), rd));
+            Ok(())
+        };
+        let speech = SpeechOut { clocks: &clocks, session: "s", playout_latency_ms: latency };
+        stream_events_with_tool_dispatch(rx, &[], TEXT_CHANNEL_DEFAULT, &mut cb, speech).await.unwrap();
+        out
+    }
+
+    fn texts(out: &[(std::time::Duration, RuntimeData)]) -> Vec<String> {
+        out.iter()
+            .filter_map(|(_, rd)| match rd {
+                RuntimeData::Text(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn text_end_is_one_chunk_after_the_reply() {
+        // A short last piece used to be held back by the tool-call stripper
+        // and split the sentinel across two chunks.
+        let out = run_stream(
+            vec![TurnEvent::Chunk("Hello there.".into()), TurnEvent::Chunk(" Bye.".into()), TurnEvent::End { playout: None }],
+            None,
+        )
+        .await;
+        let t = texts(&out);
+        assert_eq!(t.last().map(String::as_str), Some("<|text_end|>"));
+        assert_eq!(t[..t.len() - 1].concat(), "Hello there. Bye.");
+        assert!(!t[..t.len() - 1].iter().any(|s| s.contains("<|")));
+    }
+
+    #[tokio::test]
+    async fn spoken_reply_gets_speech_end_and_playout_hold() {
+        let playout = Playout { first_audio_at: std::time::Instant::now(), audio_ms: 100 };
+        let out = run_stream(
+            vec![
+                TurnEvent::Chunk("Hi.".into()),
+                TurnEvent::Audio { samples: vec![0.0; 2400], sample_rate: 24_000 },
+                TurnEvent::End { playout: Some(playout) },
+            ],
+            Some(150),
+        )
+        .await;
+        // Audio is stamped, speech_end follows the reply, and <|text_end|>
+        // waits until first audio + latency + duration (250 ms).
+        let audio_meta = out.iter().find_map(|(_, rd)| match rd {
+            RuntimeData::Audio { metadata, .. } => metadata.clone(),
+            _ => None,
+        });
+        assert_eq!(audio_meta.unwrap()["pts_us"], 0);
+        let end_idx = out
+            .iter()
+            .position(|(_, rd)| matches!(rd, RuntimeData::Json(v) if v["kind"] == "speech_end"))
+            .expect("speech_end");
+        let RuntimeData::Json(end) = &out[end_idx].1 else { unreachable!() };
+        assert_eq!(end["pts_us"], 100_000);
+        let (t_end, last) = out.last().unwrap();
+        assert!(matches!(last, RuntimeData::Text(s) if s == "<|text_end|>"));
+        assert!(end_idx < out.len() - 1);
+        assert!(*t_end >= std::time::Duration::from_millis(240), "held only {t_end:?}");
     }
 }
