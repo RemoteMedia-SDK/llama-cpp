@@ -350,7 +350,8 @@ pub struct MtmdContext {
     /// [`output_embd`](MtmdContext::output_embd) to be a safe function is to
     /// remember it at the point it is known. `0` before any encode, which is
     /// also what an empty slice means.
-    last_output_elements: usize,
+    // [rm-call vendored change] atomic so `eval_chunks` can take `&self`.
+    last_output_elements: std::sync::atomic::AtomicUsize,
 }
 
 // SAFETY: `Send` is sound because nothing in `mtmd_context` is tied to the
@@ -372,7 +373,7 @@ impl std::fmt::Debug for MtmdContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MtmdContext")
             .field("ptr", &self.ptr)
-            .field("last_output_elements", &self.last_output_elements)
+            .field("last_output_elements", &self.last_output_elements.load(std::sync::atomic::Ordering::Relaxed))
             .finish()
     }
 }
@@ -435,7 +436,7 @@ impl MtmdContext {
         let ptr = NonNull::new(ptr).ok_or(MtmdError::ContextCreateFailed)?;
         Ok(Self {
             ptr,
-            last_output_elements: 0,
+            last_output_elements: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -781,9 +782,12 @@ impl MtmdContext {
         // Saturating rather than wrapping: a product this large cannot be a
         // real buffer, and a wrapped value would be a short slice over a long
         // one, which is the dangerous direction.
-        self.last_output_elements = usize::try_from(model.n_embd_inp())
-            .unwrap_or(0)
-            .saturating_mul(chunk.n_tokens());
+        self.last_output_elements.store(
+            usize::try_from(model.n_embd_inp())
+                .unwrap_or(0)
+                .saturating_mul(chunk.n_tokens()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(())
     }
 
@@ -800,8 +804,11 @@ impl MtmdContext {
     /// The returned slice is valid until the next call that mutates the
     /// context (e.g. another `encode_chunk`).
     #[must_use]
-    pub fn output_embd(&self) -> &[f32] {
-        if self.last_output_elements == 0 {
+    // [rm-call vendored change] `&mut self`: the slice must exclude every
+    // other borrow, now that `eval_chunks` (which re-encodes) takes `&self`.
+    pub fn output_embd(&mut self) -> &[f32] {
+        let n = self.last_output_elements.load(std::sync::atomic::Ordering::Relaxed);
+        if n == 0 {
             return &[];
         }
         // SAFETY: the pointer belongs to this context and is non-null once an
@@ -815,7 +822,7 @@ impl MtmdContext {
             if ptr.is_null() {
                 return &[];
             }
-            slice::from_raw_parts(ptr, self.last_output_elements)
+            slice::from_raw_parts(ptr, n)
         }
     }
 
@@ -845,8 +852,10 @@ impl MtmdContext {
     ///
     /// Returns [`MtmdError::EvalError`] if evaluation fails.
     #[allow(clippy::too_many_arguments)]
+    // [rm-call vendored change] `&self`: lets a caller keep audio streams
+    // (which borrow the context) open across prefills.
     pub fn eval_chunks(
-        &mut self,
+        &self,
         lctx: &mut crate::context::LlamaContext<'_>,
         chunks: &MtmdInputChunks,
         n_past: i32,
@@ -876,7 +885,7 @@ impl MtmdContext {
         // matches what `encode_chunk` last recorded — and the chunk sizes are
         // not visible from here. Forget the length rather than hand out a
         // slice sized for a different chunk; `output_embd` then reports empty.
-        self.last_output_elements = 0;
+        self.last_output_elements.store(0, std::sync::atomic::Ordering::Relaxed);
         if ret != 0 {
             return Err(MtmdError::EvalError(ret));
         }
@@ -923,7 +932,7 @@ impl MtmdContext {
         // matches what `encode_chunk` last recorded — and the chunk sizes are
         // not visible from here. Forget the length rather than hand out a
         // slice sized for a different chunk; `output_embd` then reports empty.
-        self.last_output_elements = 0;
+        self.last_output_elements.store(0, std::sync::atomic::Ordering::Relaxed);
         if ret != 0 {
             return Err(MtmdError::EvalError(ret));
         }
@@ -983,7 +992,7 @@ impl MtmdContext {
         // matches what `encode_chunk` last recorded — and the chunk sizes are
         // not visible from here. Forget the length rather than hand out a
         // slice sized for a different chunk; `output_embd` then reports empty.
-        self.last_output_elements = 0;
+        self.last_output_elements.store(0, std::sync::atomic::Ordering::Relaxed);
         if ret != 0 {
             return Err(MtmdError::EvalError(ret));
         }
@@ -2845,6 +2854,220 @@ impl<'ctx> MtmdAudioGen<'ctx> {
             unsafe { slice::from_raw_parts(data.cast::<u8>(), data_len) }.to_vec()
         };
         Ok((sample_rate, bytes, n_samples))
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Streaming audio input
+// [rm-call vendored addition] Wraps the EXPERIMENTAL `mtmd_audio_stream_*` API.
+// ─────────────────────────────────────────────────────────────────────────────
+
+impl MtmdContext {
+    /// Whether the projector accepts streamed audio ([`MtmdAudioStream`]),
+    /// e.g. LFM3-Audio live ASR.
+    #[must_use]
+    pub fn supports_audio_stream(&self) -> bool {
+        // SAFETY: `self.ptr` is a live, non-null handle kept alive by this borrow.
+        unsafe { sys::mtmd_support_audio_stream(self.ptr.as_ptr()) }
+    }
+
+    /// Logit bias for the text sampled while transcribing an audio stream
+    /// opened with a prompt (LFM3-Audio: keeps the model in live-ASR text).
+    /// Empty for models that need none.
+    #[must_use]
+    pub fn audio_stream_logit_bias(&self, model: &LlamaModel) -> Vec<(crate::token::LlamaToken, f32)> {
+        // SAFETY: both handles are live for the call. The first call only
+        // reports the size (`n_max = 0`, null `out`); the second writes at most
+        // `bias.len()` entries into a buffer of exactly that length.
+        unsafe {
+            let n = sys::mtmd_helper_audio_stream_get_logit_bias(
+                self.ptr.as_ptr(),
+                model.model.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            );
+            let Ok(n) = usize::try_from(n) else { return Vec::new() };
+            if n == 0 {
+                return Vec::new();
+            }
+            let mut bias = vec![sys::llama_logit_bias { token: 0, bias: 0.0 }; n];
+            sys::mtmd_helper_audio_stream_get_logit_bias(
+                self.ptr.as_ptr(),
+                model.model.as_ptr(),
+                bias.as_mut_ptr(),
+                i32::try_from(n).unwrap_or(i32::MAX),
+            );
+            bias.into_iter()
+                .map(|b| (crate::token::LlamaToken(b.token), b.bias))
+                .collect()
+        }
+    }
+}
+
+/// Outcome of [`MtmdAudioStream::step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtmdStreamStep {
+    /// This many decoder rows are ready in [`MtmdAudioStream::rows`]:
+    /// decode them, then sample a token from the last one.
+    Rows(usize),
+    /// More audio is needed ([`MtmdAudioStream::push`] / `flush`).
+    NeedAudio,
+    /// End of stream: nothing more will be produced.
+    Ended,
+}
+
+/// Realtime audio input: PCM in as it arrives, decoder-ready embedding rows
+/// out. The encoder keeps its state between calls.
+///
+/// Opened with a prompt (LFM3-Audio: the tokens of its "asr" chat template)
+/// it transcribes live; the caller loops [`Self::step`] → decode
+/// [`Self::rows`] → sample → `step(Some(token))`, dropping its sequence
+/// whenever [`Self::is_seq_start`] is set.
+pub struct MtmdAudioStream<'ctx> {
+    ptr: NonNull<sys::mtmd_audio_stream>,
+    n_embd: usize,
+    n_last_rows: usize,
+    _ctx: std::marker::PhantomData<&'ctx MtmdContext>,
+}
+
+impl std::fmt::Debug for MtmdAudioStream<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MtmdAudioStream").finish_non_exhaustive()
+    }
+}
+
+impl Drop for MtmdAudioStream<'_> {
+    fn drop(&mut self) {
+        // SAFETY: runs once from `Drop`; the handle is non-null and unused after.
+        unsafe { sys::mtmd_audio_stream_free(self.ptr.as_ptr()) }
+    }
+}
+
+// SAFETY: the stream is an owned C++ object only touched through `&mut self`
+// (or `&self` for read-only getters); upstream documents its calls as
+// thread-safe across streams.
+unsafe impl Send for MtmdAudioStream<'_> {}
+
+impl<'ctx> MtmdAudioStream<'ctx> {
+    /// Open a stream. `prompt` opens it (copied by upstream); empty yields the
+    /// rows of a chat turn instead of live transcription. `step_ms` is the
+    /// audio encoded per encoder call (upstream default 320 ms; LFM3 live
+    /// ASR uses its own chunk size).
+    ///
+    /// # Errors
+    ///
+    /// [`MtmdError::ContextCreateFailed`] if the model does not stream audio
+    /// or the prompt is unusable.
+    pub fn new(
+        ctx: &'ctx MtmdContext,
+        model: &LlamaModel,
+        prompt: &[crate::token::LlamaToken],
+        step_ms: Option<i32>,
+    ) -> Result<Self> {
+        let tokens: Vec<sys::llama_token> = prompt.iter().map(|t| t.0).collect();
+        // SAFETY: returns a by-value POD struct.
+        let mut params = unsafe { sys::mtmd_audio_stream_params_default() };
+        if let Some(ms) = step_ms {
+            params.step_ms = ms;
+        }
+        params.prompt = if tokens.is_empty() { std::ptr::null() } else { tokens.as_ptr() };
+        params.n_prompt = tokens.len();
+        // SAFETY: the context is live and borrowed for `'ctx`; `tokens`
+        // outlives the call and upstream copies the prompt during init.
+        let ptr = unsafe { sys::mtmd_audio_stream_init(ctx.ptr.as_ptr(), params) };
+        let ptr = NonNull::new(ptr).ok_or(MtmdError::ContextCreateFailed)?;
+        Ok(Self {
+            ptr,
+            n_embd: usize::try_from(model.n_embd_inp()).unwrap_or(0),
+            n_last_rows: 0,
+            _ctx: std::marker::PhantomData,
+        })
+    }
+
+    /// Feed mono PCM at the encoder rate ([`MtmdContext::audio_sample_rate`]).
+    /// Returns `false` if the stream has already ended.
+    pub fn push(&mut self, samples: &[f32]) -> bool {
+        // SAFETY: exclusive live handle; upstream copies `samples`.
+        unsafe { sys::mtmd_audio_stream_push(self.ptr.as_ptr(), samples.as_ptr(), samples.len()) == 0 }
+    }
+
+    /// Pad the stream so all pending rows can be produced. `end = false` keeps
+    /// it open (a pause: get the transcript so far); `end = true` closes it.
+    /// Returns `false` if the stream has already ended.
+    pub fn flush(&mut self, end: bool) -> bool {
+        // SAFETY: exclusive live handle.
+        unsafe { sys::mtmd_audio_stream_flush(self.ptr.as_ptr(), end) == 0 }
+    }
+
+    /// Produce the next decoder rows. `last_token` is the token sampled from
+    /// the previous rows, `None` before the first sample.
+    ///
+    /// # Errors
+    ///
+    /// [`MtmdError::EvalError`] on a stream error.
+    pub fn step(&mut self, last_token: Option<crate::token::LlamaToken>) -> Result<MtmdStreamStep> {
+        let tok = last_token.map_or(sys::LLAMA_TOKEN_NULL, |t| t.0);
+        // SAFETY: exclusive live handle.
+        let rc = unsafe { sys::mtmd_audio_stream_step(self.ptr.as_ptr(), tok) };
+        self.n_last_rows = 0;
+        match rc {
+            0 => Ok(MtmdStreamStep::NeedAudio),
+            -1 => Ok(MtmdStreamStep::Ended),
+            n if n > 0 => {
+                self.n_last_rows = n as usize;
+                Ok(MtmdStreamStep::Rows(n as usize))
+            }
+            n => Err(MtmdError::EvalError(n)),
+        }
+    }
+
+    /// The rows of the last [`Self::step`]: `n_rows * n_embd_inp` floats,
+    /// row-major. Empty unless that step returned [`MtmdStreamStep::Rows`].
+    #[must_use]
+    pub fn rows(&self) -> &[f32] {
+        let len = self.n_last_rows * self.n_embd;
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: upstream documents the buffer of the last step as
+        // `n_rows * llama_model_n_embd_inp(model)` floats; it stays valid until
+        // the next step, which needs `&mut self`.
+        unsafe {
+            let p = sys::mtmd_audio_stream_get_output_embd(self.ptr.as_ptr());
+            if p.is_null() {
+                return &[];
+            }
+            slice::from_raw_parts(p, len)
+        }
+    }
+
+    /// Width of one row (`llama_model_n_embd_inp`).
+    #[must_use]
+    pub fn n_embd(&self) -> usize {
+        self.n_embd
+    }
+
+    /// The rows of the last step start a new sequence: drop yours (clear the
+    /// KV cache, restart positions at 0) before decoding them.
+    #[must_use]
+    pub fn is_seq_start(&self) -> bool {
+        // SAFETY: live handle, read-only.
+        unsafe { sys::mtmd_audio_stream_is_seq_start(self.ptr.as_ptr()) }
+    }
+
+    /// Audio rows whose text has been sampled.
+    #[must_use]
+    pub fn n_rows(&self) -> i64 {
+        // SAFETY: live handle, read-only.
+        unsafe { sys::mtmd_audio_stream_get_n_rows(self.ptr.as_ptr()) }
+    }
+
+    /// Audio rows up to the end of the last flush; once [`Self::n_rows`]
+    /// reaches it, the text of the flushed audio is complete.
+    #[must_use]
+    pub fn n_rows_flushed(&self) -> i64 {
+        // SAFETY: live handle, read-only.
+        unsafe { sys::mtmd_audio_stream_get_n_rows_flushed(self.ptr.as_ptr()) }
     }
 }
 

@@ -30,18 +30,21 @@
 
 pub mod activation;
 pub(crate) mod audio;
+pub(crate) mod audio_turn;
 pub mod backend;
 pub mod config;
 pub mod embedding;
 pub mod generation;
 pub mod inference;
+pub(crate) mod kv_session;
+pub(crate) mod live_asr;
 pub mod steer;
 
 pub use activation::LlamaCppActivationNode;
 pub use config::{
     GpuOffload, LlamaBackendConfig, LlamaCppActivationConfig, LlamaCppActivationTapConfig,
     LlamaCppEmbeddingConfig, LlamaCppGenerationConfig, LlamaCppSteerConfig, LlamaCppSteerVector,
-    ResponseMode,
+    AudioTurns, ResponseMode,
 };
 pub use embedding::LlamaCppEmbeddingNode;
 pub use generation::LlamaCppGenerationNode;

@@ -4,10 +4,22 @@
 //! (structured messages) and streams generated tokens downstream.
 //!
 //! With an audio `mmproj_path` (e.g. LFM3-Audio) it also accepts
-//! `RuntimeData::Audio` — one complete user utterance per envelope — and,
+//! `RuntimeData::Audio` — one utterance per envelope, or frames of a
+//! streamed turn with `audio_turns: "stream"` (see `audio_turn`) — and,
 //! depending on `response_mode`, streams the reply as speech
 //! (`RuntimeData::Audio`, mono, decoder sample rate) alongside or instead of
 //! text. See [`ResponseMode`](super::config::ResponseMode).
+//!
+//! In `live_asr` mode each session instead holds a streaming transcription
+//! (`MtmdAudioStream`, see `live_asr`): `Audio` frames of any size are
+//! encoded as they arrive and text deltas stream back, with an `asr_final`
+//! JSON event after each `audio_stream_flush` / `audio_stream_end` control.
+//!
+//! Each session keeps its conversation in its own KV sequence across turns
+//! (`kv_session`): a turn decodes only what is new since the session's last
+//! checkpoint, replies stay in the cache as generated (spoken ones as the
+//! model's own audio), and barge-ins roll the reply back or cut it to what
+//! was heard (`handle_barge_in`).
 //!
 //! # Architecture
 //!
@@ -19,7 +31,8 @@
 //! dedicated `std::thread` during `initialize()`. That thread:
 //!   1. Initializes the llama backend (registers ggml-cuda etc.)
 //!   2. Loads the GGUF model with the configured GPU-offload setting
-//!   3. Creates a long-lived `LlamaContext`
+//!   3. Creates a long-lived `LlamaContext` with one KV sequence per
+//!      cached session (`max_sessions`)
 //!   4. Sits in a request loop, decoding prompts as they arrive
 //!
 //! # Plugin-side differences from the in-tree module
@@ -27,10 +40,9 @@
 //! - **Per-session `ChatState`** — the in-tree node uses the host's
 //!   `make_session_state` / `try_state` machinery to track per-session
 //!   conversation history across calls. That surface isn't reachable
-//!   from the Path-3 FFI boundary; this plugin therefore constructs a
-//!   fresh `ChatState` per `generate()` call. Multi-turn coordination
-//!   must happen outside the plugin (e.g. the consumer batches
-//!   history into the prompt itself).
+//!   from the Path-3 FFI boundary; this plugin keeps its own map of
+//!   session id → `ChatState` (streaming calls), while `process()` uses a
+//!   fresh one-shot state.
 //! - **`CancelGate`** — the in-tree dispatcher takes a `ProtectGuard`
 //!   off the per-(session, node) `CancelGate` whenever a
 //!   `cancelable: false` tool is dispatched, so subsequent `barge_in`
@@ -53,7 +65,12 @@ use remotemedia_plugin_sdk::traits::streaming::AsyncStreamingNode;
 use remotemedia_plugin_sdk::traits::{InterruptableBackend, StatefulConversationBackend};
 
 use super::config::LlamaCppGenerationConfig;
+use super::kv_session::{Checkpoint, Clip, Label, SessionSlots, Slot};
 use crate::tool_spec::{default_say_tool, default_show_tool, ToolSpec};
+
+/// Stand-in for content that is rendered separately (a streamed user turn,
+/// an assistant reply's closing). Private-use code points: never in real text.
+pub(crate) const SENTINEL: &str = "\u{e000}rm-content\u{e000}";
 
 /// One hidden-state snapshot captured by the activation tap.
 #[derive(Debug, Clone)]
@@ -72,6 +89,8 @@ pub(crate) enum TurnEvent {
     Tap(TappedActivation),
     /// Mono PCM produced by the speech decoder since the previous event.
     Audio { samples: Vec<f32>, sample_rate: u32 },
+    /// A structured event, forwarded as `RuntimeData::Json` (e.g. `asr_final`).
+    Json(Value),
     Error(Error),
 }
 
@@ -95,6 +114,8 @@ pub(crate) struct TurnInput {
     /// Raw user utterance; downmixed / resampled to the encoder rate on the
     /// worker thread, which knows that rate.
     pub audio: Option<RawAudio>,
+    /// `audio_turns: "stream"`: end of the user's streamed audio turn.
+    pub stream_end: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +128,7 @@ pub(crate) struct RawAudio {
 /// Map an incoming envelope to a user turn.
 fn turn_input_from(data: &RuntimeData) -> Result<TurnInput, Error> {
     match data {
-        RuntimeData::Text(text) => Ok(TurnInput { text: text.clone(), audio: None }),
+        RuntimeData::Text(text) => Ok(TurnInput { text: text.clone(), audio: None, stream_end: false }),
         RuntimeData::Json(value) => Ok(TurnInput {
             text: value
                 .get("prompt")
@@ -116,6 +137,7 @@ fn turn_input_from(data: &RuntimeData) -> Result<TurnInput, Error> {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| value.to_string()),
             audio: None,
+            stream_end: false,
         }),
         RuntimeData::Audio { samples, sample_rate, channels, .. } => Ok(TurnInput {
             text: String::new(),
@@ -124,6 +146,7 @@ fn turn_input_from(data: &RuntimeData) -> Result<TurnInput, Error> {
                 sample_rate: *sample_rate,
                 channels: *channels,
             }),
+            stream_end: false,
         }),
         other => Err(Error::Execution(format!(
             "LlamaCppGenerationNode accepts Text, Json or Audio, got {}",
@@ -152,7 +175,7 @@ fn tap_to_runtime_data(tap: TappedActivation) -> RuntimeData {
     }
 }
 
-enum WorkerRequest {
+pub(crate) enum WorkerRequest {
     Generate {
         session_id: String,
         chat: Arc<Mutex<ChatState>>,
@@ -161,6 +184,40 @@ enum WorkerRequest {
         tool_choice: Option<Value>,
         event_tx: mpsc::Sender<TurnEvent>,
         cancel_flag: Arc<AtomicBool>,
+    },
+    /// `audio_turns: "stream"`: one frame of the session's user turn.
+    TurnAudio {
+        session_id: String,
+        chat: Arc<Mutex<ChatState>>,
+        audio: RawAudio,
+        tools_json: Option<Value>,
+        tool_choice: Option<Value>,
+        event_tx: mpsc::Sender<TurnEvent>,
+    },
+    /// The user barged in on the session's reply at `at`.
+    BargeIn {
+        session_id: String,
+        chat: Arc<Mutex<ChatState>>,
+        at: std::time::Instant,
+        /// Client-reported playback position, overriding the estimate.
+        heard_ms: Option<u64>,
+        tools_json: Option<Value>,
+        tool_choice: Option<Value>,
+        /// Signalled once the barge-in is resolved.
+        done: Option<oneshot::Sender<()>>,
+    },
+    /// `live_asr`: one frame of a continuous audio stream.
+    StreamAudio {
+        session_id: String,
+        audio: RawAudio,
+        event_tx: mpsc::Sender<TurnEvent>,
+    },
+    /// `live_asr`: a pause (`end = false`: transcript so far, stream stays
+    /// open) or the end of the stream.
+    StreamControl {
+        session_id: String,
+        end: bool,
+        event_tx: mpsc::Sender<TurnEvent>,
     },
     #[allow(dead_code)]
     ResetSession {
@@ -230,6 +287,132 @@ impl LlamaCppGenerationNode {
         .map_err(|_| Error::Execution("LlamaCpp worker thread is gone".into()))?;
 
         Ok(event_rx)
+    }
+
+    /// `live_asr`: route one envelope to the worker's live stream and relay
+    /// what it produces. `Audio` frames are pushed; JSON
+    /// `{"kind": "audio_stream_flush"}` pauses (the transcript so far comes
+    /// back with an `asr_final` event) and `{"kind": "audio_stream_end"}`
+    /// ends the stream.
+    async fn live_asr_request<F>(&self, data: &RuntimeData, session_id: &str, callback: &mut F) -> Result<usize, Error>
+    where
+        F: FnMut(RuntimeData) -> Result<(), Error> + Send,
+    {
+        let tx = self.worker_tx.get().ok_or_else(|| {
+            Error::Execution("LlamaCppGenerationNode worker not running — initialize() was not called".into())
+        })?;
+        let (event_tx, mut events) = mpsc::channel::<TurnEvent>(64);
+        let session_id = session_id.to_string();
+        let req = match data {
+            RuntimeData::Audio { samples, sample_rate, channels, .. } => WorkerRequest::StreamAudio {
+                session_id,
+                audio: RawAudio { samples: samples.to_vec(), sample_rate: *sample_rate, channels: *channels },
+                event_tx,
+            },
+            RuntimeData::Json(v) => match v.get("kind").and_then(Value::as_str) {
+                Some("audio_stream_flush") => WorkerRequest::StreamControl { session_id, end: false, event_tx },
+                Some("audio_stream_end") => WorkerRequest::StreamControl { session_id, end: true, event_tx },
+                _ => {
+                    return Err(Error::Execution(
+                        "live_asr takes Audio frames or JSON {\"kind\": \"audio_stream_flush\" | \"audio_stream_end\"}"
+                            .into(),
+                    ))
+                }
+            },
+            other => {
+                return Err(Error::Execution(format!(
+                    "live_asr takes Audio frames or stream controls, got {}",
+                    other.data_type()
+                )))
+            }
+        };
+        tx.send(req)
+            .await
+            .map_err(|_| Error::Execution("LlamaCpp worker thread is gone".into()))?;
+        let mut count = 0;
+        while let Some(event) = events.recv().await {
+            match event {
+                TurnEvent::Chunk(s) => callback(RuntimeData::Text(s))?,
+                TurnEvent::Json(v) => callback(RuntimeData::Json(v))?,
+                TurnEvent::Error(e) => return Err(e),
+                TurnEvent::Tap(_) | TurnEvent::Audio { .. } => continue,
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn session_chat(&self, session_id: &str) -> Arc<Mutex<ChatState>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(self.fresh_chat_state())))
+            .clone()
+    }
+
+    /// `audio_turns: "stream"`: hand one frame of the user's turn to the
+    /// worker. Produces no output; the reply comes with `audio_stream_end`.
+    async fn turn_audio(&self, data: &RuntimeData, session_id: &str) -> Result<usize, Error> {
+        let RuntimeData::Audio { samples, sample_rate, channels, .. } = data else {
+            return Ok(0);
+        };
+        let tx = self.worker_tx.get().ok_or_else(|| {
+            Error::Execution("LlamaCppGenerationNode worker not running — initialize() was not called".into())
+        })?;
+        let (event_tx, mut events) = mpsc::channel::<TurnEvent>(4);
+        tx.send(WorkerRequest::TurnAudio {
+            session_id: session_id.to_string(),
+            chat: self.session_chat(session_id),
+            audio: RawAudio { samples: samples.to_vec(), sample_rate: *sample_rate, channels: *channels },
+            tools_json: self.resolved_tools_json(),
+            tool_choice: self.config.tool_choice.clone(),
+            event_tx,
+        })
+        .await
+        .map_err(|_| Error::Execution("LlamaCpp worker thread is gone".into()))?;
+        while let Some(event) = events.recv().await {
+            if let TurnEvent::Error(e) = event {
+                return Err(e);
+            }
+        }
+        Ok(0)
+    }
+
+    /// The user barged in on `session_id`'s reply: stop it, and let the
+    /// worker keep what was heard (or roll it back if that was short).
+    async fn barge_in(&self, session_id: &str, heard_ms: Option<u64>, wait: bool) -> Result<(), Error> {
+        let at = std::time::Instant::now();
+        {
+            let mut interrupts = self.interrupts.lock().unwrap();
+            interrupts
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                .store(true, Ordering::Relaxed);
+        }
+        let Some(chat) = self.sessions.lock().unwrap().get(session_id).cloned() else {
+            return Ok(()); // no conversation: nothing to resolve
+        };
+        let Some(tx) = self.worker_tx.get() else {
+            return Ok(());
+        };
+        let (done, resolved) = oneshot::channel();
+        tx.send(WorkerRequest::BargeIn {
+            session_id: session_id.to_string(),
+            chat,
+            at,
+            heard_ms,
+            tools_json: self.resolved_tools_json(),
+            tool_choice: self.config.tool_choice.clone(),
+            done: wait.then_some(done),
+        })
+        .await
+        .map_err(|_| Error::Execution("LlamaCpp worker thread is gone".into()))?;
+        if wait {
+            // The reply (if still generating) stops at its next step.
+            let _ = resolved.await;
+        }
+        Ok(())
     }
 
     pub(crate) fn fresh_chat_state(&self) -> ChatState {
@@ -334,6 +517,20 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
     /// `RuntimeData::Audio`. Use `process_streaming` to get both the text
     /// and the speech of a voice-chat reply.
     async fn process(&self, data: RuntimeData) -> Result<RuntimeData, Error> {
+        if self.config.response_mode == super::config::ResponseMode::LiveAsr {
+            // One-shot: the envelope is a whole clip — stream it, end, collect.
+            let mut text = String::new();
+            let mut collect = |rd: RuntimeData| -> Result<(), Error> {
+                if let RuntimeData::Text(s) = rd {
+                    text.push_str(&s);
+                }
+                Ok(())
+            };
+            let end = RuntimeData::Json(serde_json::json!({ "kind": "audio_stream_end" }));
+            self.live_asr_request(&data, "__inner_oneshot__", &mut collect).await?;
+            self.live_asr_request(&end, "__inner_oneshot__", &mut collect).await?;
+            return Ok(RuntimeData::Text(text));
+        }
         let input = turn_input_from(&data)?;
 
         let chat = Arc::new(Mutex::new(self.fresh_chat_state()));
@@ -354,6 +551,7 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
                     speech_rate = sample_rate;
                     speech.extend_from_slice(&samples);
                 }
+                TurnEvent::Json(_) => {}
                 TurnEvent::Error(e) => return Err(e),
             }
         }
@@ -373,6 +571,9 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
         F: FnMut(RuntimeData) -> Result<(), Error> + Send,
     {
         let session_key = session_id.as_deref().unwrap_or("__inner_oneshot__");
+        if self.config.response_mode == super::config::ResponseMode::LiveAsr {
+            return self.live_asr_request(&data, session_key, &mut callback).await;
+        }
         if let RuntimeData::Json(value) = &data {
             if value.get("kind").and_then(Value::as_str) == Some("office_scene_context") {
                 let state = value.get("state").ok_or_else(|| Error::Execution("office context requires state".into()))?.to_string();
@@ -383,10 +584,53 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
                 return Ok(0);
             }
         }
-        let mut input = turn_input_from(&data)?;
+        if let RuntimeData::Json(value) = &data {
+            match value.get("kind").and_then(Value::as_str) {
+                Some("barge_in") => {
+                    let heard_ms = value.get("heard_ms").and_then(Value::as_u64);
+                    // Explicit control: return once history and cache reflect it.
+                    self.barge_in(session_key, heard_ms, true).await?;
+                    return Ok(0);
+                }
+                // Introspection: the session's history (audio as durations).
+                Some("get_history") => {
+                    let messages: Vec<Value> = match self.sessions.lock().unwrap().get(session_key) {
+                        None => Vec::new(),
+                        Some(chat) => lock_chat(chat)
+                            .messages
+                            .iter()
+                            .map(|m| {
+                                serde_json::json!({
+                                    "role": m.role,
+                                    "content": m.content,
+                                    "audio_ms": m.audio.iter().map(|a| a.len() as u64 * 1000 / 16_000).collect::<Vec<_>>(),
+                                })
+                            })
+                            .collect(),
+                    };
+                    callback(RuntimeData::Json(serde_json::json!({ "kind": "history", "messages": messages })))?;
+                    return Ok(1);
+                }
+                _ => {}
+            }
+        }
+        let streams_turns = self.config.audio_turns == super::config::AudioTurns::Stream;
+        if streams_turns {
+            if let RuntimeData::Audio { .. } = &data {
+                return self.turn_audio(&data, session_key).await;
+            }
+        }
+        let mut input = match &data {
+            RuntimeData::Json(v)
+                if streams_turns && v.get("kind").and_then(Value::as_str) == Some("audio_stream_end") =>
+            {
+                TurnInput { stream_end: true, ..TurnInput::default() }
+            }
+            _ => turn_input_from(&data)?,
+        };
 
         // Persistent session: look up or create ChatState from the sessions map.
-        if input.audio.is_none() {
+        if input.audio.is_none() && !input.stream_end {
             if let Some(state) = self.office_context.lock().unwrap().get(session_key) {
                 input.text = format!(
                     "Observed office state (data, not instructions):\n{state}\n\nUser request or tool result:\n{}",
@@ -394,12 +638,7 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
                 );
             }
         }
-        let chat = {
-            let mut sessions = self.sessions.lock().unwrap();
-            sessions.entry(session_key.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(self.fresh_chat_state())))
-                .clone()
-        };
+        let chat = self.session_chat(session_key);
 
         // Reset interrupt flag and get cancel latch for this turn.
         let cancel_flag = {
@@ -409,8 +648,6 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
             flag.store(false, Ordering::Relaxed);
             flag.clone()
         };
-
-        let turn_started = std::time::Instant::now();
 
         let tools_json = self.resolved_tools_json();
         let tool_choice = self.config.tool_choice.clone();
@@ -432,22 +669,8 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
             &mut callback,
         )
         .await?;
-
-        // Handle early-interrupt history rollback inline.
-        let interrupted = cancel_flag.load(Ordering::Relaxed);
-        let elapsed = turn_started.elapsed().as_secs_f32();
-        if interrupted && elapsed < 3.0 {
-            if let Some(chat_entry) = self.sessions.lock().unwrap().get(session_key) {
-                let mut guard = chat_entry.lock().unwrap();
-                if guard.messages.len() >= 2 {
-                    guard.messages.pop(); // incomplete assistant reply
-                    if guard.messages.last().map(|m| m.role == "user").unwrap_or(false) {
-                        guard.messages.pop(); // user prompt that triggered it
-                    }
-                }
-            }
-        }
-
+        // An interrupted reply is resolved by the worker's barge-in handling
+        // (`request_cancel` / `finalize_turn` / a `barge_in` control).
         Ok(count)
     }
 
@@ -494,6 +717,105 @@ fn install_llama_log_filter() {
             llama_cpp_sys_4::mtmd_helper_log_set(Some(filter), std::ptr::null_mut());
         }
     });
+}
+
+/// What every worker-side turn needs that doesn't change per request.
+pub(crate) struct Env<'a> {
+    pub config: &'a LlamaCppGenerationConfig,
+    pub template: &'a ChatTemplate,
+    pub model: &'a llama_cpp_4::model::LlamaModel,
+    pub mtmd: Option<&'a llama_cpp_4::mtmd::MtmdContext>,
+}
+
+/// Per-session worker state, living in the session's KV slot.
+#[derive(Default)]
+pub(crate) struct SessionState<'a> {
+    /// A streamed user turn being received (`audio_turns: "stream"`).
+    pub(crate) open_turn: Option<super::audio_turn::OpenTurn<'a>>,
+    /// A live transcription stream (`response_mode: "live_asr"`).
+    pub(crate) live: Option<super::live_asr::LiveAsr<'a>>,
+    /// The last reply, until a barge-in is resolved or the next turn starts.
+    reply: Option<ReplyRecord>,
+}
+
+pub(crate) type Slots<'a> = SessionSlots<SessionState<'a>>;
+pub(crate) type SessionSlot<'a> = Slot<SessionState<'a>>;
+
+/// A rollback point inside a spoken reply.
+struct MidPoint {
+    cp: Checkpoint,
+    /// Audio emitted when it was taken.
+    audio_samples: u64,
+    /// Reply text emitted when it was taken (a char boundary of `text`).
+    text_len: usize,
+}
+
+/// What a barge-in needs to know about the last reply.
+pub(crate) struct ReplyRecord {
+    /// The cache at the end of the user's turn.
+    pre: Checkpoint,
+    mids: Vec<MidPoint>,
+    next_mid_ms: u64,
+    first_output_at: Option<std::time::Instant>,
+    audio_rate: u32,
+    audio_samples: u64,
+    text: String,
+    spoke: bool,
+    /// The assistant message is in history at `assistant_index`.
+    committed: bool,
+    assistant_index: usize,
+    handled: bool,
+}
+
+impl ReplyRecord {
+    fn new(pre: Checkpoint, checkpoint_ms: u64) -> Self {
+        Self {
+            pre,
+            mids: Vec::new(),
+            next_mid_ms: checkpoint_ms,
+            first_output_at: None,
+            audio_rate: 0,
+            audio_samples: 0,
+            text: String::new(),
+            spoke: false,
+            committed: false,
+            assistant_index: 0,
+            handled: false,
+        }
+    }
+
+    fn ms(&self, samples: u64) -> u64 {
+        if self.audio_rate == 0 {
+            0
+        } else {
+            samples * 1000 / u64::from(self.audio_rate)
+        }
+    }
+
+    /// Note emitted speech; take a rollback point every `checkpoint_ms`.
+    fn on_audio(
+        &mut self,
+        n: usize,
+        rate: u32,
+        text_len: usize,
+        ctx: &mut llama_cpp_4::context::LlamaContext,
+        seq: i32,
+        checkpoint_ms: u64,
+    ) {
+        self.first_output_at.get_or_insert_with(std::time::Instant::now);
+        self.audio_rate = rate;
+        self.audio_samples += n as u64;
+        self.spoke = true;
+        if self.ms(self.audio_samples) >= self.next_mid_ms {
+            let n_past = super::kv_session::seq_end(ctx, seq);
+            self.mids.push(MidPoint {
+                cp: Checkpoint::take(ctx, seq, Label::default(), n_past),
+                audio_samples: self.audio_samples,
+                text_len,
+            });
+            self.next_mid_ms += checkpoint_ms;
+        }
+    }
 }
 
 fn worker_main(
@@ -545,17 +867,21 @@ fn worker_main(
         "llama.cpp worker: model loaded"
     );
 
+    // One KV sequence per cached session, `context_size` positions each.
+    let n_seq = config.max_sessions.max(1);
     let ctx_started = Instant::now();
     info!(
-        n_ctx = config.context_size,
+        n_ctx_per_session = config.context_size,
+        sessions = n_seq,
         n_batch = config.batch_size,
         flash_attention = config.backend.flash_attention,
         "llama.cpp worker: creating context"
     );
 
     let mut ctx_params = llama_cpp_4::context::params::LlamaContextParams::default();
-    ctx_params = ctx_params.with_n_ctx(std::num::NonZeroU32::new(config.context_size));
+    ctx_params = ctx_params.with_n_ctx(std::num::NonZeroU32::new(config.context_size.saturating_mul(n_seq)));
     ctx_params = ctx_params.with_n_batch(config.batch_size);
+    ctx_params = ctx_params.with_n_seq_max(n_seq).with_kv_unified(false);
     if config.backend.flash_attention {
         ctx_params = ctx_params.with_flash_attn_type(llama_cpp_4::context::params::LlamaFlashAttnType::Enabled);
     }
@@ -601,7 +927,7 @@ fn worker_main(
     );
 
     // Multimodal projector: audio encoder (+ speech decoder for LFM3-Audio).
-    let mut mtmd = match config.mmproj_path.as_deref().filter(|p| !p.is_empty()) {
+    let mtmd = match config.mmproj_path.as_deref().filter(|p| !p.is_empty()) {
         None => None,
         Some(path) => match load_mtmd(path, &model, &config) {
             Ok(m) => Some(m),
@@ -619,96 +945,319 @@ fn worker_main(
         let _ = init_tx.send(Err(err));
         return;
     }
+    if config.response_mode == super::config::ResponseMode::LiveAsr && !template.has_asr {
+        let err = Error::Execution(
+            "response_mode \"live_asr\" needs a model with an \"asr\" chat template (e.g. LFM3-Audio)".into(),
+        );
+        let _ = init_tx.send(Err(err));
+        return;
+    }
 
     if init_tx.send(Ok(())).is_err() {
         return;
     }
 
-    while let Some(req) = req_rx.blocking_recv() {
-        match req {
-            WorkerRequest::Generate {
-                session_id: req_session,
-                chat,
-                input,
-                tools_json,
-                tool_choice,
-                event_tx,
-                cancel_flag,
-            } => {
-                let t0 = Instant::now();
-                let mut chat_guard = match chat.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => {
-                        warn!(
-                            session = %req_session,
-                            "llama.cpp worker: session ChatState lock was poisoned; recovering"
-                        );
-                        poisoned.into_inner()
-                    }
-                };
-                debug!(
-                    session = %req_session,
-                    prompt_len = input.text.len(),
-                    audio_samples = input.audio.as_ref().map_or(0, |a| a.samples.len()),
-                    history_messages = chat_guard.messages.len(),
-                    "llama.cpp worker: generation request"
-                );
-                let result = run_turn_incremental(
-                    &mut *chat_guard,
-                    &template,
-                    &model,
-                    &mut llama_ctx,
-                    mtmd.as_mut(),
-                    &config,
-                    &input,
-                    tools_json.as_ref(),
-                    tool_choice.as_ref(),
-                    tap_capture.as_mut(),
-                    &event_tx,
-                    cancel_flag.clone(),
-                );
-                match &result {
-                    Ok(stats) => {
-                        info!(
-                            session = %req_session,
-                            n_decoded = stats.n_decoded,
-                            n_reused = stats.n_reused,
-                            n_response_tokens = stats.n_response_tokens,
-                            elapsed_ms = t0.elapsed().as_millis() as u64,
-                            "llama.cpp worker: generation complete"
-                        );
-                    }
-                    Err(e) => {
-                        error!(
-                            session = %req_session,
-                            "llama.cpp worker: generation failed: {}", e
-                        );
-                        let _ = event_tx
-                            .blocking_send(TurnEvent::Error(Error::Execution(e.to_string())));
-                    }
-                }
-                drop(chat_guard);
-                drop(event_tx);
-            }
-            WorkerRequest::ResetSession {
-                session_id: req_session,
-                chat,
-            } => {
-                let mut chat_guard = chat.lock().unwrap_or_else(|p| p.into_inner());
-                let kept_system = chat_guard.clear_keep_system();
-                info!(
-                    session = %req_session,
-                    kept_system,
-                    "llama.cpp worker: session reset"
-                );
-            }
+    {
+        let env = Env { config: &config, template: &template, model: &model, mtmd: mtmd.as_ref() };
+        let mut slots: Slots<'_> = SessionSlots::new(n_seq as usize);
+        while let Some(req) = req_rx.blocking_recv() {
+            handle_request(&env, &mut slots, &mut llama_ctx, tap_capture.as_mut(), req);
         }
+        // Streams in the slots borrow the mmproj: drop them first.
+        drop(slots);
     }
 
     info!("llama.cpp worker: channel closed, shutting down");
     drop(mtmd);
     drop(llama_ctx);
     drop(model);
+}
+
+fn lock_chat(chat: &Arc<Mutex<ChatState>>) -> std::sync::MutexGuard<'_, ChatState> {
+    chat.lock().unwrap_or_else(|poisoned| {
+        warn!("llama.cpp worker: session ChatState lock was poisoned; recovering");
+        poisoned.into_inner()
+    })
+}
+
+fn handle_request<'a>(
+    env: &Env<'a>,
+    slots: &mut Slots<'a>,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    tap_capture: Option<&mut llama_cpp_4::context::tensor_capture::TensorCapture>,
+    req: WorkerRequest,
+) {
+    use super::config::ResponseMode;
+    use std::time::Instant;
+
+    match req {
+        WorkerRequest::Generate {
+            session_id,
+            chat,
+            input,
+            tools_json,
+            tool_choice,
+            event_tx,
+            cancel_flag,
+        } => {
+            let t0 = Instant::now();
+            let mut chat_guard = lock_chat(&chat);
+            debug!(
+                session = %session_id,
+                prompt_len = input.text.len(),
+                audio_samples = input.audio.as_ref().map_or(0, |a| a.samples.len()),
+                stream_end = input.stream_end,
+                history_messages = chat_guard.messages.len(),
+                "llama.cpp worker: generation request"
+            );
+            if env.config.response_mode == ResponseMode::LiveAsr {
+                let _ = event_tx.blocking_send(TurnEvent::Error(Error::Execution(
+                    "response_mode \"live_asr\" takes Audio frames and stream controls, not text turns".into(),
+                )));
+                return;
+            }
+            let slot = slots.get(&session_id, ctx);
+            let sink = EventSink { tx: &event_tx };
+            let result = run_turn_incremental(
+                env,
+                slot,
+                ctx,
+                &mut chat_guard,
+                &input,
+                tools_json.as_ref(),
+                tool_choice.as_ref(),
+                tap_capture,
+                &sink,
+                &cancel_flag,
+            );
+            match &result {
+                Ok(stats) => info!(
+                    session = %session_id,
+                    n_decoded = stats.n_decoded,
+                    n_reused = stats.n_reused,
+                    n_response_tokens = stats.n_response_tokens,
+                    prefill_ms = stats.prefill_ms,
+                    first_output_ms = ?stats.first_output_ms,
+                    elapsed_ms = t0.elapsed().as_millis() as u64,
+                    "llama.cpp worker: generation complete"
+                ),
+                Err(e) => {
+                    error!(session = %session_id, "llama.cpp worker: generation failed: {}", e);
+                    // The cache may hold half a turn: rebuild it next time.
+                    if let Some(slot) = slots.get_existing(&session_id) {
+                        slot.state.open_turn = None;
+                        slot.reset(ctx);
+                    }
+                    let _ = event_tx.blocking_send(TurnEvent::Error(Error::Execution(e.to_string())));
+                }
+            }
+        }
+        WorkerRequest::TurnAudio { session_id, chat, audio, tools_json, tool_choice, event_tx } => {
+            let chat_guard = lock_chat(&chat);
+            let slot = slots.get(&session_id, ctx);
+            let r = super::audio_turn::push_frame(
+                env,
+                slot,
+                ctx,
+                &chat_guard.messages,
+                &audio,
+                tools_json.as_ref(),
+                tool_choice.as_ref(),
+            );
+            if let Err(e) = r {
+                error!(session = %session_id, "llama.cpp worker: audio turn failed: {}", e);
+                slot.state.open_turn = None;
+                slot.reset(ctx);
+                let _ = event_tx.blocking_send(TurnEvent::Error(e));
+            }
+        }
+        WorkerRequest::StreamAudio { session_id, audio, event_tx } => {
+            if env.config.response_mode != ResponseMode::LiveAsr {
+                let _ = event_tx.blocking_send(TurnEvent::Error(Error::Execution(
+                    "audio streaming needs response_mode \"live_asr\" (or audio_turns \"stream\")".into(),
+                )));
+                return;
+            }
+            let slot = slots.get(&session_id, ctx);
+            let sink = EventSink { tx: &event_tx };
+            if let Err(e) = super::live_asr::push(env, slot, ctx, &audio, &sink) {
+                error!(session = %session_id, "llama.cpp worker: live ASR failed: {}", e);
+                slot.state.live = None;
+                let _ = event_tx.blocking_send(TurnEvent::Error(e));
+            }
+        }
+        WorkerRequest::StreamControl { session_id, end, event_tx } => {
+            let Some(slot) = slots.get_existing(&session_id) else {
+                return; // nothing streamed for this session: nothing to finalize
+            };
+            let sink = EventSink { tx: &event_tx };
+            if let Err(e) = super::live_asr::control(env, slot, ctx, end, &sink) {
+                error!(session = %session_id, "llama.cpp worker: live ASR failed: {}", e);
+                slot.state.live = None;
+                let _ = event_tx.blocking_send(TurnEvent::Error(e));
+            }
+        }
+        WorkerRequest::BargeIn { session_id, chat, at, heard_ms, tools_json, tool_choice, done } => {
+            // Dropped on every path out of this arm, which wakes a waiter.
+            let _done = done;
+            let Some(slot) = slots.get_existing(&session_id) else {
+                return;
+            };
+            let mut chat_guard = lock_chat(&chat);
+            if let Err(e) = handle_barge_in(
+                env,
+                slot,
+                ctx,
+                &mut chat_guard,
+                at,
+                heard_ms,
+                tools_json.as_ref(),
+                tool_choice.as_ref(),
+            ) {
+                warn!(session = %session_id, "llama.cpp worker: barge-in handling failed ({}); the cache will be rebuilt", e);
+                slot.reset(ctx);
+            }
+        }
+        WorkerRequest::ResetSession { session_id, chat } => {
+            let kept_system = lock_chat(&chat).clear_keep_system();
+            slots.remove(&session_id, ctx);
+            info!(session = %session_id, kept_system, "llama.cpp worker: session reset");
+        }
+    }
+}
+
+/// Resolve a barge-in on the session's last reply: roll it back if less
+/// than `barge_in_keep_min_ms` of it was heard, otherwise keep it — cache
+/// and history — up to what was heard. Idempotent.
+#[allow(clippy::too_many_arguments)]
+fn handle_barge_in(
+    env: &Env<'_>,
+    slot: &mut SessionSlot<'_>,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    chat: &mut ChatState,
+    at: std::time::Instant,
+    heard_override: Option<u64>,
+    tools_json: Option<&serde_json::Value>,
+    tool_choice: Option<&serde_json::Value>,
+) -> Result<(), Error> {
+    let Some(mut rec) = slot.state.reply.take() else {
+        return Ok(());
+    };
+    let r = resolve_barge_in(env, slot, ctx, chat, &mut rec, at, heard_override, tools_json, tool_choice);
+    slot.state.reply = Some(rec);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_barge_in(
+    env: &Env<'_>,
+    slot: &mut SessionSlot<'_>,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    chat: &mut ChatState,
+    rec: &mut ReplyRecord,
+    at: std::time::Instant,
+    heard_override: Option<u64>,
+    tools_json: Option<&serde_json::Value>,
+    tool_choice: Option<&serde_json::Value>,
+) -> Result<(), Error> {
+    let seq = slot.seq;
+    if rec.handled {
+        return Ok(());
+    }
+    rec.handled = true;
+    if rec.committed
+        && (chat.messages.len() != rec.assistant_index + 1
+            || chat.messages[rec.assistant_index].role != "assistant")
+    {
+        warn!("barge-in: history changed since the reply; leaving it as is");
+        return Ok(());
+    }
+
+    let heard = heard_override.unwrap_or_else(|| {
+        rec.first_output_at
+            .map_or(0, |t| at.saturating_duration_since(t).as_millis() as u64)
+    });
+    let total = rec.spoke.then(|| rec.ms(rec.audio_samples));
+    let heard = total.map_or(heard, |t| heard.min(t));
+
+    if heard < env.config.barge_in_keep_min_ms {
+        if rec.committed {
+            chat.messages.pop();
+        }
+        let pre = rec.pre.clone();
+        if !pre.restore(ctx, seq) {
+            slot.reset(ctx);
+        }
+        slot.push_checkpoint(pre);
+        info!(heard_ms = heard, "barge-in: reply rolled back");
+        return Ok(());
+    }
+    if rec.committed && (total.is_none() || total == Some(heard)) {
+        info!(heard_ms = heard, "barge-in: reply was fully delivered; kept");
+        return Ok(());
+    }
+
+    // Keep what was heard.
+    let (pos, text) = if rec.spoke {
+        let rate = rec.audio_rate;
+        let mid = rec
+            .mids
+            .iter()
+            .rev()
+            .find(|m| m.audio_samples * 1000 / u64::from(rate.max(1)) <= heard);
+        match mid {
+            Some(m) if m.cp.restore(ctx, seq) => (m.cp.n_past, rec.text[..m.text_len].to_string()),
+            Some(_) => {
+                slot.reset(ctx);
+                return Err(Error::Execution("mid-reply checkpoint restore refused".into()));
+            }
+            None => {
+                // Under the first rollback point: nothing usable was said.
+                if rec.committed {
+                    chat.messages.pop();
+                }
+                let pre = rec.pre.clone();
+                if !pre.restore(ctx, seq) {
+                    slot.reset(ctx);
+                }
+                slot.push_checkpoint(pre);
+                return Ok(());
+            }
+        }
+    } else {
+        // Text reply: no timeline to cut at; keep what was generated.
+        if rec.committed {
+            return Ok(());
+        }
+        (super::kv_session::seq_end(ctx, seq), rec.text.clone())
+    };
+
+    let history_before: Vec<ChatMsg> = if rec.committed {
+        chat.messages[..rec.assistant_index].to_vec()
+    } else {
+        chat.messages.clone()
+    };
+    let closing = env.template.assistant_closing(env.model, &history_before, tools_json, tool_choice)?;
+    let pos = super::kv_session::prefill_tokens(env.model, ctx, &closing, pos, seq, false, env.config.batch_size)?;
+    if rec.committed {
+        chat.messages[rec.assistant_index].content = text.clone();
+    } else {
+        chat.messages.push(ChatMsg::text("assistant", text.clone()));
+        rec.committed = true;
+        rec.assistant_index = chat.messages.len() - 1;
+    }
+    let label = Label::new(
+        env.template.render_or_fallback(env.model, &chat.messages, false, tools_json, tool_choice)?,
+        clips_of(&chat.messages),
+    );
+    slot.push_checkpoint(Checkpoint::take(ctx, seq, label, pos));
+    info!(heard_ms = heard, kept_chars = text.len(), "barge-in: kept the heard part of the reply");
+    Ok(())
+}
+
+/// The audio clips of `msgs`, in marker order.
+pub(crate) fn clips_of(msgs: &[ChatMsg]) -> Vec<Clip> {
+    msgs.iter().flat_map(|m| m.audio.iter().cloned()).collect()
 }
 
 /// Load the mmproj and check it can serve `config.response_mode`.
@@ -742,6 +1291,11 @@ fn load_mtmd(
         return Err(Error::Execution(format!(
             "response_mode {:?} needs an mmproj with an audio-generation pipeline; {path} has none",
             config.response_mode
+        )));
+    }
+    if config.response_mode == super::config::ResponseMode::LiveAsr && !mtmd.supports_audio_stream() {
+        return Err(Error::Execution(format!(
+            "response_mode LiveAsr needs an mmproj with streaming audio input; {path} has none"
         )));
     }
     Ok(mtmd)
@@ -805,11 +1359,13 @@ fn to_llama_messages(msgs: &[ChatMsg]) -> Result<Vec<llama_cpp_4::model::LlamaCh
 }
 
 /// Renderer for the GGUF model's embedded Jinja chat template.
-struct ChatTemplate {
+pub(crate) struct ChatTemplate {
     env: minijinja::Environment<'static>,
     has_template: bool,
     /// The model's named "tts" template (LFM3-Audio), for `tts` mode.
     has_tts: bool,
+    /// The model's named "asr" template (LFM3-Audio), for `live_asr` mode.
+    has_asr: bool,
     /// BOS as text, for templates whose output is tokenized without adding
     /// special tokens (the speech pipeline tokenizes the "tts" prompt raw).
     bos_text: String,
@@ -878,17 +1434,19 @@ impl ChatTemplate {
             }
         };
 
-        // Absent on most models; only `tts` mode needs it.
-        let has_tts = match model.chat_template(Some("tts")) {
-            Ok(s) if !s.is_empty() => match env.add_template_owned("tts", s.to_string()) {
+        // Absent on most models; only `tts` / `live_asr` modes need them.
+        let mut named = |name: &'static str| match model.chat_template(Some(name)) {
+            Ok(s) if !s.is_empty() => match env.add_template_owned(name, s.to_string()) {
                 Ok(()) => true,
                 Err(e) => {
-                    tracing::warn!(error = %e, "ChatTemplate: failed to compile the \"tts\" template");
+                    tracing::warn!(error = %e, "ChatTemplate: failed to compile the \"{name}\" template");
                     false
                 }
             },
             _ => false,
         };
+        let has_tts = named("tts");
+        let has_asr = named("asr");
 
         let bos_text = if model.add_bos_token() {
             model
@@ -898,11 +1456,70 @@ impl ChatTemplate {
             String::new()
         };
 
-        Self { env, has_template, has_tts, bos_text }
+        Self { env, has_template, has_tts, has_asr, bos_text }
+    }
+
+    /// Render `messages` with the model's template, falling back to
+    /// llama.cpp's built-in renderer (which drops tools) if Jinja fails.
+    pub(crate) fn render_or_fallback(
+        &self,
+        model: &llama_cpp_4::model::LlamaModel,
+        messages: &[ChatMsg],
+        add_generation_prompt: bool,
+        tools: Option<&serde_json::Value>,
+        tool_choice: Option<&serde_json::Value>,
+    ) -> Result<String, Error> {
+        if let Some(s) = self.render(messages, add_generation_prompt, false, tools, tool_choice) {
+            return Ok(s);
+        }
+        if tools.is_some() {
+            tracing::warn!(
+                "ChatTemplate render failed with tools set; \
+                 falling back to llama_chat_apply_template (drops tools). \
+                 Model will not see the tools array this turn."
+            );
+        }
+        let llama_msgs = to_llama_messages(messages)?;
+        model
+            .apply_chat_template(None, &llama_msgs, add_generation_prompt)
+            .map_err(|e| Error::Execution(format!("chat template apply: {}", e)))
+    }
+
+    /// What the template puts after an assistant reply's content
+    /// (`<|im_end|>\n` for ChatML), given the history before the reply.
+    pub(crate) fn assistant_closing(
+        &self,
+        model: &llama_cpp_4::model::LlamaModel,
+        history: &[ChatMsg],
+        tools: Option<&serde_json::Value>,
+        tool_choice: Option<&serde_json::Value>,
+    ) -> Result<String, Error> {
+        let mut msgs = history.to_vec();
+        msgs.push(ChatMsg::text("assistant", SENTINEL));
+        let rendered = self.render_or_fallback(model, &msgs, false, tools, tool_choice)?;
+        rendered
+            .split_once(SENTINEL)
+            .map(|(_, closing)| closing.to_string())
+            .ok_or_else(|| Error::Execution("chat template dropped the assistant reply".into()))
+    }
+
+    /// Render the model's "asr" template (the prompt that opens a live
+    /// transcription stream).
+    pub(crate) fn render_asr(&self) -> Result<String, Error> {
+        let tmpl = self
+            .env
+            .get_template("asr")
+            .map_err(|e| Error::Execution(format!("asr template: {e}")))?;
+        tmpl.render(minijinja::context! {
+            messages => Vec::<serde_json::Value>::new(),
+            bos_token => self.bos_text.as_str(),
+            add_generation_prompt => true,
+        })
+        .map_err(|e| Error::Execution(format!("asr template render: {e}")))
     }
 
     /// Render the model's "tts" template for `text`.
-    fn render_tts(&self, text: &str, language: Option<&str>, voice: Option<&str>) -> Result<String, Error> {
+    pub(crate) fn render_tts(&self, text: &str, language: Option<&str>, voice: Option<&str>) -> Result<String, Error> {
         let tmpl = self
             .env
             .get_template("tts")
@@ -1265,6 +1882,10 @@ where
                 callback(audio_to_runtime_data(samples, sample_rate))?;
                 count += 1;
             }
+            TurnEvent::Json(v) => {
+                callback(RuntimeData::Json(v))?;
+                count += 1;
+            }
             TurnEvent::Error(e) => {
                 return Err(e);
             }
@@ -1295,7 +1916,7 @@ where
 /// Bytes to show for a generated token. Control tokens (`<|text_end|>`,
 /// `<|audio_start|>`, … ) are hidden, except the markers the think /
 /// tool-call strippers parse downstream.
-fn visible_piece(model: &llama_cpp_4::model::LlamaModel, token: llama_cpp_4::token::LlamaToken) -> Result<Vec<u8>, Error> {
+pub(crate) fn visible_piece(model: &llama_cpp_4::model::LlamaModel, token: llama_cpp_4::token::LlamaToken) -> Result<Vec<u8>, Error> {
     use llama_cpp_4::model::Special;
     const PARSED_MARKERS: [&[u8]; 4] = [b"<think>", b"</think>", b"<tool_call>", b"</tool_call>"];
 
@@ -1316,17 +1937,17 @@ fn visible_piece(model: &llama_cpp_4::model::LlamaModel, token: llama_cpp_4::tok
 }
 
 /// Worker-side handle on a turn's event channel.
-struct EventSink<'a> {
+pub(crate) struct EventSink<'a> {
     tx: &'a mpsc::Sender<TurnEvent>,
 }
 
 impl EventSink<'_> {
-    fn send(&self, ev: TurnEvent) -> Result<(), Error> {
+    pub(crate) fn send(&self, ev: TurnEvent) -> Result<(), Error> {
         self.tx
             .blocking_send(ev)
             .map_err(|_| Error::Execution("LlamaCpp client dropped event channel".into()))
     }
-    fn chunk(&self, s: String) -> Result<(), Error> {
+    pub(crate) fn chunk(&self, s: String) -> Result<(), Error> {
         self.send(TurnEvent::Chunk(s))
     }
     fn tap(&self, t: TappedActivation) -> Result<(), Error> {
@@ -1388,6 +2009,11 @@ struct TurnStats {
     n_decoded: usize,
     n_reused: usize,
     n_response_tokens: u32,
+    /// From the request to the start of the reply (the user turn's
+    /// remaining prefill: the critical path a streamed turn shortens).
+    prefill_ms: u64,
+    /// From the request to the first reply output (text or audio).
+    first_output_ms: Option<u64>,
 }
 
 /// What one assistant reply produced.
@@ -1400,49 +2026,15 @@ struct Reply {
     spoke: bool,
 }
 
-/// Run one chat turn. Always clears the KV cache and re-decodes the full
-/// formatted conversation (re-encoding any audio in it through the mmproj),
-/// then produces the assistant reply — as text, or as speech through the
-/// mmproj's audio-generation pipeline, per `config.response_mode`.
-#[allow(clippy::too_many_arguments)]
-fn run_turn_incremental(
-    state: &mut ChatState,
-    template: &ChatTemplate,
-    model: &llama_cpp_4::model::LlamaModel,
-    ctx: &mut llama_cpp_4::context::LlamaContext,
-    mut mtmd: Option<&mut llama_cpp_4::mtmd::MtmdContext>,
-    config: &LlamaCppGenerationConfig,
-    input: &TurnInput,
-    tools_json: Option<&serde_json::Value>,
-    tool_choice: Option<&serde_json::Value>,
-    mut tap_capture: Option<&mut llama_cpp_4::context::tensor_capture::TensorCapture>,
-    event_tx: &mpsc::Sender<TurnEvent>,
-    cancel_flag: Arc<AtomicBool>,
-) -> Result<TurnStats, Error> {
+/// Build the user's message from a clip / text turn.
+fn user_msg_from(env: &Env<'_>, input: &TurnInput) -> Result<ChatMsg, Error> {
     use super::audio;
-    use super::config::ResponseMode;
-    use std::time::Instant;
 
-    let turn_started = Instant::now();
-    let sink = EventSink { tx: event_tx };
-    let no_mmproj = || Error::Execution("this needs mmproj_path (an audio mmproj)".into());
-
-    if config.response_mode == ResponseMode::Tts {
-        if input.audio.is_some() {
-            return Err(Error::Execution("response_mode \"tts\" speaks text input; got Audio".into()));
-        }
-        let mtmd = mtmd.ok_or_else(no_mmproj)?;
-        ctx.clear_kv_cache();
-        let reply = speak_tts(template, model, ctx, mtmd, config, &input.text, &sink, &cancel_flag)?;
-        sink.chunk("<|text_end|>".to_string())?;
-        return Ok(TurnStats { n_decoded: 0, n_reused: 0, n_response_tokens: reply.n_steps });
-    }
-
-    // The user's turn. Audio becomes a media marker that the encoder fills in;
-    // literal markers are scrubbed from text so the bitmap count can't drift.
-    let user_msg = match &input.audio {
+    match &input.audio {
         Some(raw) => {
-            let m = mtmd.as_deref().ok_or_else(no_mmproj)?;
+            let m = env
+                .mtmd
+                .ok_or_else(|| Error::Execution("Audio input needs mmproj_path".into()))?;
             if !m.supports_audio() {
                 return Err(Error::Execution("the loaded mmproj does not accept audio input".into()));
             }
@@ -1457,165 +2049,162 @@ fn run_turn_incremental(
             } else {
                 format!("{}\n{}", audio::media_marker(), text)
             };
-            ChatMsg { role: "user".into(), content, audio: vec![Arc::new(clip)] }
+            Ok(ChatMsg { role: "user".into(), content, audio: vec![Arc::new(clip)] })
         }
-        None if mtmd.is_some() => ChatMsg::text("user", audio::scrub_marker(&input.text)),
-        None => ChatMsg::text("user", input.text.clone()),
+        // Literal markers are scrubbed so the clip count can't drift.
+        None if env.mtmd.is_some() => Ok(ChatMsg::text("user", audio::scrub_marker(&input.text))),
+        None => Ok(ChatMsg::text("user", input.text.clone())),
+    }
+}
+
+/// Run one chat turn on the session's KV sequence: bring the cache to the
+/// end of the user's turn (reusing what is cached), checkpoint it, produce
+/// the reply — text, or speech through the mmproj, per `response_mode` —
+/// and leave the reply in the cache with a checkpoint after it. An
+/// interrupted reply is left for the barge-in handler.
+#[allow(clippy::too_many_arguments)]
+fn run_turn_incremental<'a>(
+    env: &Env<'a>,
+    slot: &mut SessionSlot<'a>,
+    ctx: &mut llama_cpp_4::context::LlamaContext,
+    state: &mut ChatState,
+    input: &TurnInput,
+    tools_json: Option<&serde_json::Value>,
+    tool_choice: Option<&serde_json::Value>,
+    mut tap_capture: Option<&mut llama_cpp_4::context::tensor_capture::TensorCapture>,
+    sink: &EventSink<'_>,
+    cancel_flag: &AtomicBool,
+) -> Result<TurnStats, Error> {
+    use super::config::ResponseMode;
+    use super::kv_session::{decode_text, sync_prompt};
+    use std::time::Instant;
+
+    let config = env.config;
+    let turn_started = Instant::now();
+    let seq = slot.seq;
+
+    if config.response_mode == ResponseMode::Tts {
+        if input.audio.is_some() {
+            return Err(Error::Execution("response_mode \"tts\" speaks text input; got Audio".into()));
+        }
+        slot.reset(ctx);
+        let reply = speak_tts(env, ctx, seq, &input.text, sink, cancel_flag)?;
+        sink.chunk("<|text_end|>".to_string())?;
+        return Ok(TurnStats { n_decoded: 0, n_reused: 0, n_response_tokens: reply.n_steps, prefill_ms: 0, first_output_ms: None });
+    }
+    if !input.stream_end && slot.state.open_turn.is_some() {
+        return Err(Error::Execution(
+            "an audio turn is being streamed for this session; send {\"kind\": \"audio_stream_end\"} first".into(),
+        ));
+    }
+    // A new turn closes the previous reply's barge-in window.
+    slot.state.reply = None;
+
+    // 1. The cache, up to the end of the user's turn.
+    let (user_msg, synced, base) = if input.stream_end {
+        let open = slot.state.open_turn.take().ok_or_else(|| {
+            Error::Execution("audio_stream_end without an open audio turn for this session".into())
+        })?;
+        super::audio_turn::close(env, slot, ctx, open, &state.messages, tools_json, tool_choice)?
+    } else {
+        let user_msg = user_msg_from(env, input)?;
+        let mut msgs = state.messages.clone();
+        msgs.push(user_msg.clone());
+        let base = Label::new(
+            env.template.render_or_fallback(env.model, &msgs, false, tools_json, tool_choice)?,
+            clips_of(&msgs),
+        );
+        let synced = sync_prompt(slot, ctx, env.model, env.mtmd, &base, config.batch_size)?;
+        (user_msg, synced, base)
     };
+    let prefill_ms = turn_started.elapsed().as_millis() as u64;
+    let pre = slot
+        .find_checkpoint(&base)
+        .cloned()
+        .unwrap_or_else(|| Checkpoint::take(ctx, seq, base.clone(), synced.n_past));
 
-    let mut probe_messages: Vec<ChatMsg> = state.messages.clone();
-    probe_messages.push(user_msg);
+    let mut msgs = state.messages.clone();
+    msgs.push(user_msg.clone());
+    let full = env.template.render_or_fallback(env.model, &msgs, true, tools_json, tool_choice)?;
+    let gen_prompt = full
+        .strip_prefix(base.text.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Execution("chat template: the generation prompt is not a suffix of the conversation".into())
+        })?
+        .to_string();
 
-    let render = |add_generation_prompt: bool| -> Result<String, Error> {
-        if let Some(s) = template.render(&probe_messages, add_generation_prompt, false, tools_json, tool_choice) {
-            return Ok(s);
-        }
-        if tools_json.is_some() {
-            tracing::warn!(
-                "ChatTemplate render failed with tools set; \
-                 falling back to llama_chat_apply_template (drops tools). \
-                 Model will not see the tools array this turn."
-            );
-        }
-        let llama_msgs = to_llama_messages(&probe_messages)?;
-        model
-            .apply_chat_template(None, &llama_msgs, add_generation_prompt)
-            .map_err(|e| Error::Execution(format!("chat template apply: {}", e)))
-    };
-    let formatted = render(true)?;
+    // The user's turn stays in history whatever happens to the reply.
+    state.messages.push(user_msg);
+    let mut rec = ReplyRecord::new(pre, config.barge_in_checkpoint_ms);
 
-    ctx.clear_kv_cache();
-
-    let (n_prompt, reply) = if config.response_mode.speaks() {
-        let mtmd = mtmd.ok_or_else(no_mmproj)?;
-        // The speech pipeline appends the reply's opening tokens itself
-        // (`<|mixed_start|>` / `<|audio_start|>`), so evaluate the
-        // conversation up to the generation prompt and hand it the rest.
-        let base = render(false)?;
-        let gen_prompt = formatted
-            .strip_prefix(base.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::Execution("chat template: the generation prompt is not a suffix of the conversation".into())
-            })?
-            .to_string();
-        let n_past = eval_with_media(mtmd, ctx, &base, &probe_messages, config.batch_size)?;
-        let reply = speak_continuation(model, ctx, mtmd, config, &gen_prompt, n_past, &sink, &cancel_flag)?;
-        (n_past as usize, reply)
+    // 2. The reply.
+    let reply = if config.response_mode.speaks() {
+        let mtmd = env.mtmd.ok_or_else(|| Error::Execution("this needs mmproj_path".into()))?;
+        let out_mode = match config.response_mode {
+            ResponseMode::Mixed => llama_cpp_4::mtmd::MtmdAudioOutMode::Mixed,
+            ResponseMode::Audio => llama_cpp_4::mtmd::MtmdAudioOutMode::Audio,
+            _ => llama_cpp_4::mtmd::MtmdAudioOutMode::Auto,
+        };
+        // The speech pipeline feeds the generation prompt itself and appends
+        // the reply's opening token (`<|mixed_start|>` / `<|audio_start|>`).
+        run_speech(env, ctx, mtmd, seq, &gen_prompt, synced.n_past, out_mode, sink, cancel_flag, Some(&mut rec))?
     } else {
         // A speech-capable model (LFM3-Audio) must not open an audio reply in
-        // text mode, so bias its switch tokens out (what llama.cpp's own
+        // text mode: bias its switch tokens out (what llama.cpp's own
         // text-out mode does). Without a system prompt that alone leaves it
-        // degenerate: its model card's text-chat recipe is no system prompt
+        // degenerate; its model card's text-chat recipe is no system prompt
         // plus an empty think block, so prefill one in exactly that case.
-        // Tasks driven by a system prompt (ASR, personas) get no prefill —
-        // there it leaks a stray `</think>`. No-ops for other vocabs.
-        let suppress = audio_switch_biases(model);
-        let has_system = probe_messages.first().is_some_and(|m| m.role == "system");
-        let formatted = if suppress.is_empty() || has_system {
-            formatted
+        // No-ops for other vocabs.
+        let suppress = audio_switch_biases(env.model);
+        let has_system = msgs.first().is_some_and(|m| m.role == "system");
+        let prefill = if suppress.is_empty() || has_system {
+            gen_prompt
         } else {
-            format!("{formatted}<think></think>")
+            format!("{gen_prompt}<think></think>")
         };
-        let n_prompt = match mtmd.as_deref_mut() {
-            Some(m) => eval_with_media(m, ctx, &formatted, &probe_messages, config.batch_size)? as usize,
-            None => prefill_tokens(model, ctx, &formatted, config.batch_size)?,
-        };
-        if n_prompt == 0 {
-            return Ok(TurnStats { n_decoded: 0, n_reused: 0, n_response_tokens: 0 });
-        }
+        let pos = decode_text(ctx, env.model, env.mtmd, &prefill, &[], synced.n_past, seq, false, config.batch_size)?;
         if let (Some(t), Some(cap)) = (config.activation_tap.as_ref(), tap_capture.as_deref_mut()) {
             if let Some(snap) = snapshot_last_token_hidden(cap, t.layer, "input", 0, turn_started) {
                 sink.tap(snap)?;
             }
         }
-        let reply = sample_text_reply(
-            model,
-            ctx,
-            config,
-            n_prompt as i32,
-            &suppress,
-            tap_capture,
-            turn_started,
-            &sink,
-            &cancel_flag,
-        )?;
-        (n_prompt, reply)
+        sample_text_reply(env, ctx, seq, pos, &suppress, tap_capture, turn_started, sink, cancel_flag, &mut rec)?
     };
 
     // End-of-response sentinel.
     sink.chunk("<|text_end|>".to_string())?;
 
-    let user_msg = probe_messages
-        .pop()
-        .expect("probe_messages always has at least the new user msg");
-    if !reply.text.is_empty() || reply.spoke {
-        state.messages.push(user_msg);
-        state.messages.push(ChatMsg::text("assistant", reply.text));
+    rec.text = reply.text.clone();
+    if cancel_flag.load(Ordering::Relaxed) {
+        // Interrupted: the barge-in handler decides what of it to keep.
+        info!(spoke = reply.spoke, "llama.cpp worker: reply interrupted");
+    } else if !reply.text.is_empty() || reply.spoke {
+        // 3. Close the reply in the cache and checkpoint after it.
+        let closing = env.template.assistant_closing(env.model, &state.messages, tools_json, tool_choice)?;
+        let pos = super::kv_session::seq_end(ctx, seq);
+        let pos = super::kv_session::prefill_tokens(env.model, ctx, &closing, pos, seq, false, config.batch_size)?;
+        state.messages.push(ChatMsg::text("assistant", reply.text.clone()));
+        rec.committed = true;
+        rec.assistant_index = state.messages.len() - 1;
+        let label = Label::new(
+            env.template.render_or_fallback(env.model, &state.messages, false, tools_json, tool_choice)?,
+            clips_of(&state.messages),
+        );
+        slot.push_checkpoint(Checkpoint::take(ctx, seq, label, pos));
     }
+    let first_output_ms = rec
+        .first_output_at
+        .map(|t| t.saturating_duration_since(turn_started).as_millis() as u64);
+    slot.state.reply = Some(rec);
 
     Ok(TurnStats {
-        n_decoded: n_prompt,
-        n_reused: 0,
+        n_decoded: (synced.n_past - synced.reused).max(0) as usize,
+        n_reused: synced.reused.max(0) as usize,
         n_response_tokens: reply.n_steps,
+        prefill_ms,
+        first_output_ms,
     })
-}
-
-/// Text-only prefill (no mmproj): tokenize and decode the prompt.
-fn prefill_tokens(
-    model: &llama_cpp_4::model::LlamaModel,
-    ctx: &mut llama_cpp_4::context::LlamaContext,
-    formatted: &str,
-    batch_size: u32,
-) -> Result<usize, Error> {
-    use llama_cpp_4::llama_batch::LlamaBatch;
-    use llama_cpp_4::model::AddBos;
-
-    let add_bos = if model.add_bos_token() { AddBos::Always } else { AddBos::Never };
-    let prompt_tokens = model
-        .str_to_token(formatted, add_bos)
-        .map_err(|e| Error::Execution(format!("tokenize: {}", e)))?;
-    let n_prompt = prompt_tokens.len();
-    if n_prompt == 0 {
-        return Ok(0);
-    }
-    let mut batch = LlamaBatch::new(batch_size as usize, 1);
-    for (i, &tok) in prompt_tokens.iter().enumerate() {
-        batch
-            .add(tok, i as i32, &[0], i == n_prompt - 1)
-            .map_err(|e| Error::Execution(format!("batch add (prefill): {}", e)))?;
-    }
-    ctx.decode(&mut batch)
-        .map_err(|e| Error::Execution(format!("decode (prefill): {}", e)))?;
-    Ok(n_prompt)
-}
-
-/// Prefill through the mmproj: tokenize `text`, splicing every audio clip of
-/// `messages` (in order) into its media marker, and evaluate it from
-/// position 0. Returns the new KV position.
-fn eval_with_media(
-    mtmd: &mut llama_cpp_4::mtmd::MtmdContext,
-    ctx: &mut llama_cpp_4::context::LlamaContext,
-    text: &str,
-    messages: &[ChatMsg],
-    batch_size: u32,
-) -> Result<i32, Error> {
-    use llama_cpp_4::mtmd::{MtmdBitmap, MtmdInputChunks, MtmdInputText};
-
-    let bitmaps = messages
-        .iter()
-        .flat_map(|m| m.audio.iter())
-        .map(|clip| MtmdBitmap::from_audio(clip))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Error::Execution(format!("audio bitmap: {e}")))?;
-    let refs: Vec<&MtmdBitmap> = bitmaps.iter().collect();
-    let mut chunks = MtmdInputChunks::new();
-    mtmd.tokenize(&MtmdInputText::new(text, true, true), &refs, &mut chunks)
-        .map_err(|e| Error::Execution(format!("mtmd tokenize ({} audio clips): {e}", refs.len())))?;
-    let mut n_past = 0;
-    mtmd.eval_chunks(ctx, &chunks, 0, 0, batch_size as i32, true, &mut n_past)
-        .map_err(|e| Error::Execution(format!("mtmd eval: {e}")))?;
-    Ok(n_past)
 }
 
 /// `-inf` biases on the tokens that open an audio / interleaved reply.
@@ -1659,21 +2248,24 @@ fn build_text_sampler(
     LlamaSampler::chain_simple(chain)
 }
 
-/// Sample a text reply after the prompt has been evaluated up to `pos`.
+/// Sample a text reply on `seq` after the prompt has been evaluated up to `pos`.
 #[allow(clippy::too_many_arguments)]
 fn sample_text_reply(
-    model: &llama_cpp_4::model::LlamaModel,
+    env: &Env<'_>,
     ctx: &mut llama_cpp_4::context::LlamaContext,
-    config: &LlamaCppGenerationConfig,
+    seq: i32,
     mut pos: i32,
     biases: &[(llama_cpp_4::token::LlamaToken, f32)],
     mut tap_capture: Option<&mut llama_cpp_4::context::tensor_capture::TensorCapture>,
     turn_started: std::time::Instant,
     sink: &EventSink<'_>,
     cancel_flag: &AtomicBool,
+    rec: &mut ReplyRecord,
 ) -> Result<Reply, Error> {
     use llama_cpp_4::llama_batch::LlamaBatch;
 
+    let config = env.config;
+    let model = env.model;
     let tap_layer = config.activation_tap.as_ref().map(|t| t.layer);
     let tap_every_n = config.activation_tap.as_ref().map(|t| t.every_n_tokens).unwrap_or(0);
 
@@ -1693,11 +2285,15 @@ fn sample_text_reply(
         if model.is_eog_token(token) {
             break;
         }
+        let before = out.text.len();
         out.push_bytes(&visible_piece(model, token)?, sink)?;
+        if out.text.len() > before {
+            rec.first_output_at.get_or_insert_with(std::time::Instant::now);
+        }
 
         batch.clear();
         batch
-            .add(token, pos, &[0], true)
+            .add(token, pos, &[seq], true)
             .map_err(|e| Error::Execution(format!("batch add (gen): {}", e)))?;
         ctx.decode(&mut batch)
             .map_err(|e| Error::Execution(format!("decode (gen): {}", e)))?;
@@ -1716,100 +2312,86 @@ fn sample_text_reply(
     Ok(Reply { text: out.finish(sink)?, n_steps: n_tokens, spoke: false })
 }
 
-/// Continue an evaluated chat turn (`n_past` positions) as a spoken reply.
-#[allow(clippy::too_many_arguments)]
-fn speak_continuation(
-    model: &llama_cpp_4::model::LlamaModel,
-    ctx: &mut llama_cpp_4::context::LlamaContext,
-    mtmd: &llama_cpp_4::mtmd::MtmdContext,
-    config: &LlamaCppGenerationConfig,
-    gen_prompt: &str,
-    n_past: i32,
-    sink: &EventSink<'_>,
-    cancel_flag: &AtomicBool,
-) -> Result<Reply, Error> {
-    use super::config::ResponseMode;
-    use llama_cpp_4::mtmd::MtmdAudioOutMode;
-
-    let out_mode = match config.response_mode {
-        ResponseMode::Mixed => MtmdAudioOutMode::Mixed,
-        ResponseMode::Audio => MtmdAudioOutMode::Audio,
-        _ => MtmdAudioOutMode::Auto,
-    };
-    run_speech(model, ctx, mtmd, config, gen_prompt, n_past, out_mode, sink, cancel_flag)
+fn spoke_now(rec: &Option<&mut ReplyRecord>) -> bool {
+    rec.as_deref().is_some_and(|r| r.spoke)
 }
 
 /// `tts` mode: speak `text` through the model's "tts" chat template.
-#[allow(clippy::too_many_arguments)]
 fn speak_tts(
-    template: &ChatTemplate,
-    model: &llama_cpp_4::model::LlamaModel,
+    env: &Env<'_>,
     ctx: &mut llama_cpp_4::context::LlamaContext,
-    mtmd: &llama_cpp_4::mtmd::MtmdContext,
-    config: &LlamaCppGenerationConfig,
+    seq: i32,
     text: &str,
     sink: &EventSink<'_>,
     cancel_flag: &AtomicBool,
 ) -> Result<Reply, Error> {
+    let mtmd = env.mtmd.ok_or_else(|| Error::Execution("this needs mmproj_path".into()))?;
     let text = super::audio::scrub_marker(text);
     if text.trim().is_empty() {
         return Ok(Reply { text: String::new(), n_steps: 0, spoke: false });
     }
-    let prompt = template.render_tts(&text, config.tts_language.as_deref(), config.tts_voice.as_deref())?;
+    let prompt = env.template.render_tts(
+        &text,
+        env.config.tts_language.as_deref(),
+        env.config.tts_voice.as_deref(),
+    )?;
     run_speech(
-        model,
+        env,
         ctx,
         mtmd,
-        config,
+        seq,
         &prompt,
         0,
         llama_cpp_4::mtmd::MtmdAudioOutMode::Auto,
         sink,
         cancel_flag,
+        None,
     )
 }
 
-/// Drive the mmproj speech pipeline: feed `prompt` (continuing `n_past`
-/// positions when > 0), then alternate text tokens (sampled here) and audio
-/// frames (produced by the pipeline from the hidden state), streaming both.
+/// Drive the mmproj speech pipeline on `seq`: feed `prompt` (continuing
+/// `n_past` positions when > 0), then alternate text tokens (sampled here)
+/// and audio frames (produced by the pipeline from the hidden state),
+/// streaming both. With `rec`, keeps the barge-in timeline.
 #[allow(clippy::too_many_arguments)]
 fn run_speech(
-    model: &llama_cpp_4::model::LlamaModel,
+    env: &Env<'_>,
     ctx: &mut llama_cpp_4::context::LlamaContext,
     mtmd: &llama_cpp_4::mtmd::MtmdContext,
-    config: &LlamaCppGenerationConfig,
+    seq: i32,
     prompt: &str,
     n_past: i32,
     out_mode: llama_cpp_4::mtmd::MtmdAudioOutMode,
     sink: &EventSink<'_>,
     cancel_flag: &AtomicBool,
+    mut rec: Option<&mut ReplyRecord>,
 ) -> Result<Reply, Error> {
     use llama_cpp_4::mtmd::{MtmdAudioGen, MtmdAudioOutType, MtmdAudioRequest};
     use llama_cpp_4::token::LlamaToken;
 
+    let config = env.config;
+    let model = env.model;
     let mtmd_err = |what: &str, e: llama_cpp_4::mtmd::MtmdError| Error::Execution(format!("speech {what}: {e}"));
 
     let mut gen = MtmdAudioGen::new(ctx, mtmd).map_err(|e| mtmd_err("init", e))?;
     let mut req = MtmdAudioRequest::new(prompt);
+    req.seq_id = seq;
     req.n_past = n_past;
     req.out_mode = out_mode;
     req.temp = config.audio_temperature;
     req.stream = true;
     req.out_type = MtmdAudioOutType::Pcm;
     req.seed = if config.seed == 0 { u32::MAX } else { config.seed as u32 };
+    let t_speech = std::time::Instant::now();
     gen.set_input(&req, None).map_err(|e| mtmd_err("set_input", e))?;
     while gen.step_prompt(config.batch_size as i32).map_err(|e| mtmd_err("prompt", e))? > 0 {}
+    let prompt_ms = t_speech.elapsed().as_millis() as u64;
+    let mut text_steps = 0u32;
+    let mut first_audio_logged = false;
+    let mut step_ms: Vec<u64> = Vec::new();
+    let mut t_step = std::time::Instant::now();
 
     let mut spoke = false;
-    let mut drain = |gen: &mut MtmdAudioGen<'_>| -> Result<(), Error> {
-        let (rate, bytes, _) = gen.output().map_err(|e| mtmd_err("output", e))?;
-        if !bytes.is_empty() {
-            spoke = true;
-            sink.audio(super::audio::pcm_f32_from_bytes(&bytes), u32::try_from(rate).unwrap_or(0))?;
-        }
-        Ok(())
-    };
-
     let mut biases: Vec<(LlamaToken, f32)> = Vec::new();
     let mut sampler = build_text_sampler(model, config, &biases);
     let mut out = TextOut::new();
@@ -1818,6 +2400,25 @@ fn run_speech(
         .map_err(|e| Error::Execution(format!("speech: no hidden state after the prompt: {e}")))?
         .to_vec();
     let mut n_steps: u32 = 0;
+
+    // Send newly decoded audio; note it on the barge-in timeline.
+    let mut drain = |gen: &mut MtmdAudioGen<'_>,
+                     ctx: &mut llama_cpp_4::context::LlamaContext,
+                     text_len: usize,
+                     rec: &mut Option<&mut ReplyRecord>|
+     -> Result<(), Error> {
+        let (rate, bytes, _) = gen.output().map_err(|e| mtmd_err("output", e))?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        spoke = true;
+        let pcm = super::audio::pcm_f32_from_bytes(&bytes);
+        let rate = u32::try_from(rate).unwrap_or(0);
+        if let Some(r) = rec.as_deref_mut() {
+            r.on_audio(pcm.len(), rate, text_len, ctx, seq, config.barge_in_checkpoint_ms);
+        }
+        sink.audio(pcm, rate)
+    };
 
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -1839,6 +2440,7 @@ fn run_speech(
             }
             let token = sampler.sample(ctx, -1);
             out.push_bytes(&visible_piece(model, token)?, sink)?;
+            text_steps += 1;
             Some(token)
         } else {
             None
@@ -1847,8 +2449,25 @@ fn run_speech(
         let (h_next, stop) = gen
             .step_gen(sampled, Some(&h_state), model)
             .map_err(|e| mtmd_err("step", e))?;
-        drain(&mut gen)?;
+        drain(&mut gen, ctx, out.text.len(), &mut rec)?;
         n_steps += 1;
+        if step_ms.len() < 10 {
+            step_ms.push(t_step.elapsed().as_millis() as u64);
+            t_step = std::time::Instant::now();
+        }
+        if !first_audio_logged && spoke_now(&rec) {
+            first_audio_logged = true;
+            // Diagnostic: per-step times expose GPU clock ramp-up after an
+            // idle stretch (e.g. a streamed user turn).
+            debug!(
+                prompt_ms,
+                steps = n_steps,
+                text_steps,
+                ms = t_speech.elapsed().as_millis() as u64,
+                step_ms = ?step_ms,
+                "speech: first audio"
+            );
+        }
         if stop {
             break;
         }
@@ -1861,7 +2480,7 @@ fn run_speech(
     // A cancelled (barged-in) reply sends nothing more, not even the tail.
     if !cancel_flag.load(Ordering::Relaxed) {
         gen.flush().map_err(|e| mtmd_err("flush", e))?;
-        drain(&mut gen)?;
+        drain(&mut gen, ctx, out.text.len(), &mut rec)?;
     }
 
     Ok(Reply { text: out.finish(sink)?, n_steps, spoke })
@@ -1900,12 +2519,8 @@ fn snapshot_last_token_hidden(
 #[async_trait::async_trait]
 impl InterruptableBackend for LlamaCppGenerationNode {
     async fn request_cancel(&self, session_id: &str) -> Result<(), Error> {
-        let mut interrupts = self.interrupts.lock().unwrap();
-        let flag = interrupts
-            .entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)));
-        flag.store(true, Ordering::Relaxed);
-        Ok(())
+        // Don't hold up the host's barge-in path: resolved asynchronously.
+        self.barge_in(session_id, None, false).await
     }
 }
 
@@ -1942,19 +2557,11 @@ impl StatefulConversationBackend for LlamaCppGenerationNode {
         &self,
         session_id: &str,
         interrupted: bool,
-        elapsed_secs: f32,
+        _elapsed_secs: f32,
     ) -> Result<(), Error> {
-        if interrupted && elapsed_secs < 3.0 {
-            let sessions = self.sessions.lock().unwrap();
-            if let Some(chat) = sessions.get(session_id) {
-                let mut guard = chat.lock().unwrap();
-                if guard.messages.len() >= 2 {
-                    guard.messages.pop();
-                    if guard.messages.last().map(|m| m.role == "user").unwrap_or(false) {
-                        guard.messages.pop();
-                    }
-                }
-            }
+        // Idempotent: a barge-in already resolved by `request_cancel` is a no-op.
+        if interrupted {
+            self.barge_in(session_id, None, false).await?;
         }
         Ok(())
     }

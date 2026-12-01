@@ -220,10 +220,11 @@ speech:
 }
 ```
 
-- **Input**: each `Audio` envelope is one complete user utterance (put a
-  VAD / segmenter upstream). Any rate / channel count; it is downmixed and
-  resampled to the encoder rate (16 kHz). The clip stays in the session
-  history and is re-encoded on later turns, so follow-ups can refer to it.
+- **Input**: with `audio_turns: "clip"` (default) each `Audio` envelope is
+  one complete user utterance (put a VAD / segmenter upstream); with
+  `"stream"` see *Streamed audio turns* below. Any rate / channel count;
+  it is downmixed and resampled to the encoder rate (16 kHz). The clip's
+  PCM stays in the session history, so follow-ups can refer to it.
 - **`response_mode`**:
   - `text` (default): text reply. On LFM3 the audio-switch tokens are
     biased out; with no system prompt the reply is prefilled with
@@ -236,6 +237,7 @@ speech:
   - `tts`: speak the input text verbatim via the model's "tts" template
     (`tts_language`, e.g. `en` / `en-gb` / `fr`; `tts_voice`:
     `female` | `male`). No history.
+  - `live_asr`: streaming transcription — see below.
 - **Output**: speech streams as mono `RuntimeData::Audio`
   (`metadata.kind = "llm_speech"`, 24 kHz for LFM3-Audio) as frames are
   decoded — first audio ~250 ms after the request on an RTX 4090, ~5x
@@ -250,6 +252,97 @@ speech:
 `examples/lfm3_voice_chat.rs` drives the node end to end (ASR, voice chat
 with a follow-up turn, tools, TTS) and transcribes its own speech back as
 a check.
+
+#### Streaming transcription (`response_mode: "live_asr"`)
+
+Feeds the audio encoder as audio arrives (llama.cpp's experimental
+`mtmd_audio_stream_*` API, opened with the model's "asr" template), so
+no VAD is needed to cut utterances and text streams out mid-sentence:
+
+- **Input**: `RuntimeData::Audio` frames of any size / rate / channel
+  count (resampled with a stateful resampler, so frame boundaries are
+  seamless), plus JSON controls:
+  `{"kind": "audio_stream_flush"}` — a pause: transcribe everything so
+  far, stream stays open; `{"kind": "audio_stream_end"}` — end the
+  stream (the next frame opens a new one).
+- **Output**: transcript text deltas as `RuntimeData::Text` while audio is
+  still arriving (LFM3 transcribes in 0.96 s chunks), and after each
+  flush / end a `RuntimeData::Json`
+  `{"kind": "asr_final", "text": …, "end": bool, "audio_ms": …, "elapsed_ms": …}`
+  holding the text since the previous final.
+- **Behaviour**: greedy decoding under the stream's logit bias; the model
+  restarts its context every 30 s of audio by itself (tested past it).
+  `stream_step_ms` overrides the encoder step for models that honour it.
+  `process()` treats one envelope as a whole clip (stream + end) and
+  returns the text.
+- **Limits**: one live stream per session (up to `max_sessions` at once,
+  each on its own KV sequence). Changing the input rate / channels
+  mid-stream is an error; end the stream first.
+- Measured on an RTX 4090 with 20 ms real-time frames: first words ~1 s
+  into the audio, a pause's final ~10 ms after the flush, the closing
+  final ~30–130 ms after the last frame; 35 s of audio fed as fast as
+  possible transcribes in 2.5–4 s.
+
+`examples/lfm3_live_asr.rs` runs these cases (real-time with a pause, a
+35 s stream, one-shot).
+
+### Sessions, cache reuse and barge-in
+
+Each conversation (`session_id`) keeps its own KV sequence across turns —
+up to `max_sessions` (default 4) at once; the context holds
+`context_size` tokens per session. A turn decodes only what is new since
+the session's last checkpoint (on LFM3-Audio a follow-up prefills in
+~10–20 ms instead of re-decoding the history). The least recently used
+session is evicted when all are taken; its history is kept and re-decoded
+(audio re-encoded from its PCM) on its next turn. Replies stay in the
+cache as generated — for spoken replies that is LFM3's own audio, which it
+attends to on later turns.
+
+Hybrid models like LFM3 (recurrent + sliding-window attention) can't trim
+their state back past the last batch, so rollback points snapshot that
+state (`llama_state_seq_*` with `PARTIAL_ONLY`, < 1 MiB, ~4 ms) and are
+restored before trimming the attention cache — verified bit-exact against
+an uninterrupted decode. Anything that doesn't match a checkpoint (history
+edits, `set_context`, eviction) falls back to a rebuild from history.
+
+**Barge-in** (`request_cancel`, `finalize_turn(interrupted)`, or a
+`{"kind": "barge_in", "heard_ms": N}` control that waits until applied):
+
+- The reply stops at its next step. The user's turn is always kept.
+- If less than `barge_in_keep_min_ms` (default 2000) of the reply was
+  heard, it is rolled back — cache and history.
+- Otherwise it is kept up to what was heard: rollback points are taken
+  every `barge_in_checkpoint_ms` (default 1000) of spoken audio, and the
+  reply is cut back to the last one within the heard audio (cache and
+  transcript). "Heard" is estimated as the time since the first audio was
+  emitted, capped at the audio generated; `heard_ms` overrides it. The
+  kept transcript can lead the kept audio by up to one text block (LFM3
+  writes ~6 text tokens before speaking them).
+
+`{"kind": "get_history"}` returns the session's messages (audio as
+durations) for inspection.
+
+#### Streamed audio turns (`audio_turns: "stream"`)
+
+`Audio` envelopes are frames of the user's turn: the first one brings the
+cache to the start of the user's message, then each frame is encoded and
+decoded as it arrives (an `MtmdAudioStream` in chat-turn mode).
+`{"kind": "audio_stream_end"}` (e.g. from a VAD) ends the turn — the rest
+of the message is decoded and the reply streams back on that call. On a
+7 s utterance 88 of 89 audio rows are decoded while the user speaks, so
+the turn's remaining prefill drops from ~110 ms (clip) to ~70 ms on an
+RTX 4090 — more for longer utterances. End-to-end first-audio latency did
+not improve in our runs (median 273 ms vs 194 ms for clip turns): after
+seconds of near-idle streaming the first reply steps run 3–8x slower
+(30–60 ms vs ~7 ms per step) and settle within ~150 ms, consistent with
+GPU clock ramp-up; with the GPU kept at performance clocks (busy server,
+or the driver's "prefer maximum performance") that gap should disappear,
+but this is not verified. Text input while a turn is open is an error.
+
+`examples/lfm3_sessions.rs` runs it all: interleaved sessions, eviction,
+streamed vs clip turns (7 trials), and barge-in before / after a reply
+finished. Run it with `RUST_LOG=llama_cpp_plugin=info` to see per-turn
+`n_decoded` / `n_reused` / `prefill_ms` / `first_output_ms`.
 
 ### Multi-Token Prediction (Qwen3.6 MTP)
 

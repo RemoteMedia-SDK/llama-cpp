@@ -25,7 +25,7 @@
 name        = "llama-cpp"
 version     = "0.6.0"
 language    = "rust"
-description = "llama.cpp GGUF inference nodes (generation, embedding, activation extraction, steering) — RemoteMedia SDK Path 3 loadable plugin. v0.6.0 bumps llama-cpp-4 0.3 → 0.12 (llama.cpp b12388 / v1.0.0) and adds audio input + streamed speech output (LFM3-Audio)."
+description = "llama.cpp GGUF inference nodes (generation, embedding, activation extraction, steering) — RemoteMedia SDK Path 3 loadable plugin. v0.6.0 bumps llama-cpp-4 0.3 → 0.12 (llama.cpp b12388 / v1.0.0) and adds audio input, streamed speech output and live (streaming) ASR (LFM3-Audio)."
 
 [rust]
 node_types    = [
