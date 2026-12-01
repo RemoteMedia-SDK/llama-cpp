@@ -350,7 +350,8 @@ pub struct MtmdContext {
     /// [`output_embd`](MtmdContext::output_embd) to be a safe function is to
     /// remember it at the point it is known. `0` before any encode, which is
     /// also what an empty slice means.
-    last_output_elements: usize,
+    // [rm-call vendored change] atomic so `eval_chunks` can take `&self`.
+    last_output_elements: std::sync::atomic::AtomicUsize,
 }
 
 // SAFETY: `Send` is sound because nothing in `mtmd_context` is tied to the
@@ -372,7 +373,7 @@ impl std::fmt::Debug for MtmdContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MtmdContext")
             .field("ptr", &self.ptr)
-            .field("last_output_elements", &self.last_output_elements)
+            .field("last_output_elements", &self.last_output_elements.load(std::sync::atomic::Ordering::Relaxed))
             .finish()
     }
 }
@@ -435,7 +436,7 @@ impl MtmdContext {
         let ptr = NonNull::new(ptr).ok_or(MtmdError::ContextCreateFailed)?;
         Ok(Self {
             ptr,
-            last_output_elements: 0,
+            last_output_elements: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -781,9 +782,12 @@ impl MtmdContext {
         // Saturating rather than wrapping: a product this large cannot be a
         // real buffer, and a wrapped value would be a short slice over a long
         // one, which is the dangerous direction.
-        self.last_output_elements = usize::try_from(model.n_embd_inp())
-            .unwrap_or(0)
-            .saturating_mul(chunk.n_tokens());
+        self.last_output_elements.store(
+            usize::try_from(model.n_embd_inp())
+                .unwrap_or(0)
+                .saturating_mul(chunk.n_tokens()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(())
     }
 
@@ -800,8 +804,11 @@ impl MtmdContext {
     /// The returned slice is valid until the next call that mutates the
     /// context (e.g. another `encode_chunk`).
     #[must_use]
-    pub fn output_embd(&self) -> &[f32] {
-        if self.last_output_elements == 0 {
+    // [rm-call vendored change] `&mut self`: the slice must exclude every
+    // other borrow, now that `eval_chunks` (which re-encodes) takes `&self`.
+    pub fn output_embd(&mut self) -> &[f32] {
+        let n = self.last_output_elements.load(std::sync::atomic::Ordering::Relaxed);
+        if n == 0 {
             return &[];
         }
         // SAFETY: the pointer belongs to this context and is non-null once an
@@ -815,7 +822,7 @@ impl MtmdContext {
             if ptr.is_null() {
                 return &[];
             }
-            slice::from_raw_parts(ptr, self.last_output_elements)
+            slice::from_raw_parts(ptr, n)
         }
     }
 
@@ -845,8 +852,10 @@ impl MtmdContext {
     ///
     /// Returns [`MtmdError::EvalError`] if evaluation fails.
     #[allow(clippy::too_many_arguments)]
+    // [rm-call vendored change] `&self`: lets a caller keep audio streams
+    // (which borrow the context) open across prefills.
     pub fn eval_chunks(
-        &mut self,
+        &self,
         lctx: &mut crate::context::LlamaContext<'_>,
         chunks: &MtmdInputChunks,
         n_past: i32,
@@ -876,7 +885,7 @@ impl MtmdContext {
         // matches what `encode_chunk` last recorded — and the chunk sizes are
         // not visible from here. Forget the length rather than hand out a
         // slice sized for a different chunk; `output_embd` then reports empty.
-        self.last_output_elements = 0;
+        self.last_output_elements.store(0, std::sync::atomic::Ordering::Relaxed);
         if ret != 0 {
             return Err(MtmdError::EvalError(ret));
         }
@@ -923,7 +932,7 @@ impl MtmdContext {
         // matches what `encode_chunk` last recorded — and the chunk sizes are
         // not visible from here. Forget the length rather than hand out a
         // slice sized for a different chunk; `output_embd` then reports empty.
-        self.last_output_elements = 0;
+        self.last_output_elements.store(0, std::sync::atomic::Ordering::Relaxed);
         if ret != 0 {
             return Err(MtmdError::EvalError(ret));
         }
@@ -983,7 +992,7 @@ impl MtmdContext {
         // matches what `encode_chunk` last recorded — and the chunk sizes are
         // not visible from here. Forget the length rather than hand out a
         // slice sized for a different chunk; `output_embd` then reports empty.
-        self.last_output_elements = 0;
+        self.last_output_elements.store(0, std::sync::atomic::Ordering::Relaxed);
         if ret != 0 {
             return Err(MtmdError::EvalError(ret));
         }

@@ -144,6 +144,37 @@ pub struct LlamaCppGenerationConfig {
     /// `live_asr` mode: audio per encoder call in ms (`None` = the model's
     /// own chunking; LFM3-Audio live ASR uses 0.96 s chunks regardless).
     pub stream_step_ms: Option<u32>,
+
+    /// Sessions whose conversation stays cached (one KV sequence each).
+    /// The context holds `context_size` tokens per session; the least
+    /// recently used session is evicted (its history is kept and re-decoded
+    /// on its next turn).
+    pub max_sessions: u32,
+
+    /// How `RuntimeData::Audio` forms a user turn. See [`AudioTurns`].
+    pub audio_turns: AudioTurns,
+
+    /// Barge-in: a spoken reply interrupted after less than this much heard
+    /// audio is rolled back entirely; longer ones are kept up to what was
+    /// heard.
+    pub barge_in_keep_min_ms: u64,
+
+    /// Barge-in: spacing of the rollback points taken while a reply is
+    /// spoken, i.e. the granularity of "what was heard".
+    pub barge_in_checkpoint_ms: u64,
+}
+
+/// How audio input forms user turns (chat / speech response modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTurns {
+    /// Each `Audio` envelope is one complete utterance (default).
+    #[default]
+    Clip,
+    /// `Audio` envelopes are frames of the user's turn, encoded and decoded
+    /// as they arrive; `{"kind": "audio_stream_end"}` ends the turn and
+    /// produces the reply.
+    Stream,
 }
 
 /// How `LlamaCppGenerationNode` produces a reply.
@@ -235,6 +266,10 @@ impl Default for LlamaCppGenerationConfig {
             tts_language: None,
             tts_voice: None,
             stream_step_ms: None,
+            max_sessions: 4,
+            audio_turns: AudioTurns::Clip,
+            barge_in_keep_min_ms: 2000,
+            barge_in_checkpoint_ms: 1000,
         }
     }
 }
@@ -268,6 +303,23 @@ impl LlamaCppGenerationConfig {
         }
         if self.max_audio_steps == 0 {
             return Err("max_audio_steps must be > 0".to_string());
+        }
+        if self.max_sessions == 0 {
+            return Err("max_sessions must be > 0".to_string());
+        }
+        if self.barge_in_checkpoint_ms == 0 {
+            return Err("barge_in_checkpoint_ms must be > 0".to_string());
+        }
+        if self.audio_turns == AudioTurns::Stream {
+            if self.mmproj_path.as_deref().unwrap_or("").is_empty() {
+                return Err("audio_turns \"stream\" needs mmproj_path".to_string());
+            }
+            if matches!(self.response_mode, ResponseMode::LiveAsr | ResponseMode::Tts) {
+                return Err(format!(
+                    "audio_turns \"stream\" applies to chat turns, not response_mode {:?}",
+                    self.response_mode
+                ));
+            }
         }
         Ok(())
     }

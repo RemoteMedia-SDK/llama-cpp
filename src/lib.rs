@@ -41,7 +41,7 @@ pub use crate::llama_cpp::{
     GpuOffload, LlamaBackendConfig, LlamaCppActivationConfig, LlamaCppActivationNode,
     LlamaCppActivationTapConfig, LlamaCppEmbeddingConfig, LlamaCppEmbeddingNode,
     LlamaCppGenerationConfig, LlamaCppGenerationNode, LlamaCppSteerConfig, LlamaCppSteerNode,
-    LlamaCppSteerVector, ResponseMode,
+    LlamaCppSteerVector, AudioTurns, ResponseMode,
 };
 
 // ---------------------------------------------------------------------------
