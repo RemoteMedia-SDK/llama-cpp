@@ -3,7 +3,8 @@
 # Provides four streaming nodes that wrap the llama.cpp C library
 # through safe Rust bindings via the `llama-cpp-4` crate:
 #
-#   LlamaCppGenerationNode  — chat / completion w/ token streaming + tool calls
+#   LlamaCppGenerationNode  — chat / completion w/ token streaming + tool calls;
+#                             with an audio mmproj: audio in, streamed speech out
 #   LlamaCppEmbeddingNode   — text → dense vector embeddings
 #   LlamaCppActivationNode  — capture hidden-state activations at arbitrary layers
 #   LlamaCppSteerNode       — inject activation deltas (emotion steering, DoG)
@@ -22,9 +23,9 @@
 
 [plugin]
 name        = "llama-cpp"
-version     = "0.5.0"
+version     = "0.6.0"
 language    = "rust"
-description = "llama.cpp GGUF inference nodes (generation, embedding, activation extraction, steering) — RemoteMedia SDK Path 3 loadable plugin. v0.2.0 bumps llama-cpp-4 0.2.13 → 0.3.0 for Qwen3.6 MTP support."
+description = "llama.cpp GGUF inference nodes (generation, embedding, activation extraction, steering) — RemoteMedia SDK Path 3 loadable plugin. v0.6.0 bumps llama-cpp-4 0.3 → 0.12 (llama.cpp b12388 / v1.0.0) and adds audio input + streamed speech output (LFM3-Audio)."
 
 [rust]
 node_types    = [

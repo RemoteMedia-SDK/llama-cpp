@@ -42,7 +42,7 @@ pub fn run_generation(
     ctx_params = ctx_params.with_n_ctx(NonZeroU32::new(config.context_size));
     ctx_params = ctx_params.with_n_batch(config.batch_size);
     if config.backend.flash_attention {
-        ctx_params = ctx_params.with_flash_attention(true);
+        ctx_params = ctx_params.with_flash_attn_type(llama_cpp_4::context::params::LlamaFlashAttnType::Enabled);
     }
     if let Some(threads) = config.backend.threads {
         ctx_params = ctx_params.with_n_threads(threads as i32);
@@ -222,7 +222,7 @@ pub fn run_embedding(
     ctx_params = ctx_params.with_embeddings(true);
 
     if flash_attention {
-        ctx_params = ctx_params.with_flash_attention(true);
+        ctx_params = ctx_params.with_flash_attn_type(llama_cpp_4::context::params::LlamaFlashAttnType::Enabled);
     }
 
     if let Some(threads) = threads {
@@ -313,10 +313,13 @@ pub fn run_activation(
     ctx_params = ctx_params.with_n_ctx(NonZeroU32::new(context_size));
     ctx_params = ctx_params.with_n_batch(batch_size);
     ctx_params = ctx_params.with_embeddings(true);
-    ctx_params = ctx_params.with_tensor_capture(&mut capture);
+    // SAFETY: `capture` is a local declared before `ctx`, so it is dropped
+    // after the context and never moved; it is only read after `decode`
+    // returns, never concurrently with the eval callback.
+    ctx_params = unsafe { ctx_params.with_tensor_capture(&mut capture) };
 
     if flash_attention {
-        ctx_params = ctx_params.with_flash_attention(true);
+        ctx_params = ctx_params.with_flash_attn_type(llama_cpp_4::context::params::LlamaFlashAttnType::Enabled);
     }
 
     if let Some(threads) = threads {

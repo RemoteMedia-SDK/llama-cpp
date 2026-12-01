@@ -116,6 +116,60 @@ pub struct LlamaCppGenerationConfig {
     /// Forwarded as the `tool_choice` Jinja kwarg.
     #[serde(default)]
     pub tool_choice: Option<Value>,
+
+    /// Multimodal projector GGUF (audio encoder + speech decoder), e.g.
+    /// `mmproj-LFM3-Audio-2B-Q8_0.gguf`. Required for `RuntimeData::Audio`
+    /// input and for every `response_mode` other than `text`.
+    #[serde(alias = "mmproj")]
+    pub mmproj_path: Option<String>,
+
+    /// How replies are produced. See [`ResponseMode`].
+    pub response_mode: ResponseMode,
+
+    /// Audio-frame temperature for spoken output; `None` keeps the model
+    /// default stored in the GGUF (LFM3-Audio: 1.0).
+    pub audio_temperature: Option<f32>,
+
+    /// Cap on generation steps (text tokens + audio frames) for a spoken
+    /// reply. `max_tokens` still caps text-only replies.
+    pub max_audio_steps: u32,
+
+    /// `tts` mode: language code for the model's "tts" template
+    /// (e.g. `en`, `en-gb`, `fr`). Default `en`.
+    pub tts_language: Option<String>,
+
+    /// `tts` mode: voice for the model's "tts" template (`female` | `male`).
+    pub tts_voice: Option<String>,
+}
+
+/// How `LlamaCppGenerationNode` produces a reply.
+///
+/// Every mode except `text` needs an audio-generation mmproj
+/// (`mmproj_path`); spoken output is streamed downstream as mono
+/// `RuntimeData::Audio` at the decoder's sample rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseMode {
+    /// Text only (default). With an audio mmproj loaded, the model is kept
+    /// from switching into audio.
+    #[default]
+    Text,
+    /// Voice chat: interleaved text and speech. The text is the transcript
+    /// of what is spoken.
+    Mixed,
+    /// Speech only.
+    Audio,
+    /// The model decides between text and speech per turn.
+    Auto,
+    /// Text-to-speech: speak the input text verbatim through the model's
+    /// "tts" chat template (`tts_language`, `tts_voice`). No chat history.
+    Tts,
+}
+
+impl ResponseMode {
+    pub fn speaks(self) -> bool {
+        !matches!(self, Self::Text)
+    }
 }
 
 /// Configuration for the activation-tap side-channel.
@@ -157,6 +211,12 @@ impl Default for LlamaCppGenerationConfig {
             tools: Vec::new(),
             active_tools: None,
             tool_choice: None,
+            mmproj_path: None,
+            response_mode: ResponseMode::Text,
+            audio_temperature: None,
+            max_audio_steps: 2048,
+            tts_language: None,
+            tts_voice: None,
         }
     }
 }
@@ -175,6 +235,21 @@ impl LlamaCppGenerationConfig {
         }
         if self.temperature < 0.0 {
             return Err("temperature must be >= 0".to_string());
+        }
+        if self.response_mode.speaks() && self.mmproj_path.as_deref().unwrap_or("").is_empty() {
+            return Err(format!(
+                "response_mode {:?} needs mmproj_path (an audio-generation projector)",
+                self.response_mode
+            ));
+        }
+        if self.response_mode.speaks() && self.activation_tap.is_some() {
+            return Err("activation_tap is only supported with response_mode \"text\"".to_string());
+        }
+        if self.audio_temperature.is_some_and(|t| t < 0.0) {
+            return Err("audio_temperature must be >= 0".to_string());
+        }
+        if self.max_audio_steps == 0 {
+            return Err("max_audio_steps must be > 0".to_string());
         }
         Ok(())
     }

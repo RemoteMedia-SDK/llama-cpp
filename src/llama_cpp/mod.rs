@@ -5,7 +5,7 @@
 //!
 //! | Node | Purpose |
 //! |---|---|
-//! | [`LlamaCppGenerationNode`] | Text generation (chat / completion) w/ token streaming + tool calls |
+//! | [`LlamaCppGenerationNode`] | Chat / completion w/ token streaming + tool calls; audio in + streamed speech out with an audio mmproj |
 //! | [`LlamaCppEmbeddingNode`] | Text → dense vector embeddings |
 //! | [`LlamaCppActivationNode`] | Capture hidden-state activations at arbitrary layers |
 //! | [`LlamaCppSteerNode`] | Inject activation deltas (emotion steering, DoG) |
@@ -29,6 +29,7 @@
 //!   side) for now.
 
 pub mod activation;
+pub(crate) mod audio;
 pub mod backend;
 pub mod config;
 pub mod embedding;
@@ -40,6 +41,7 @@ pub use activation::LlamaCppActivationNode;
 pub use config::{
     GpuOffload, LlamaBackendConfig, LlamaCppActivationConfig, LlamaCppActivationTapConfig,
     LlamaCppEmbeddingConfig, LlamaCppGenerationConfig, LlamaCppSteerConfig, LlamaCppSteerVector,
+    ResponseMode,
 };
 pub use embedding::LlamaCppEmbeddingNode;
 pub use generation::LlamaCppGenerationNode;

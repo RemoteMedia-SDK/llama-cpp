@@ -1,6 +1,6 @@
 [package]
 name = "llama-cpp-plugin"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 publish = false
 
@@ -12,6 +12,13 @@ publish = false
 # Path-3 plugin lets the host stay slim while consumers who want
 # in-process GGUF inference opt-in via the loadable .so.
 [workspace]
+
+# llama-cpp-4 0.12.0 fails to compile on x86_64-pc-windows-msvc: `fit.rs`
+# matches bindgen enum constants as `u32`, but MSVC bindgen emits them as
+# `c_int`. Vendored with a two-arm fix (see vendor/llama-cpp-4/src/fit.rs);
+# drop this once upstream eugenehp/llama-cpp-rs ships a fix.
+[patch.crates-io]
+llama-cpp-4 = { path = "vendor/llama-cpp-4" }
 
 [profile.release]
 opt-level = 3
@@ -52,17 +59,22 @@ bytemuck = { version = "1.14", features = ["derive"] }
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "time"] }
 tracing = "0.1"
 
-# Pinned ahead of the host workspace (host is at =0.2.13) to pull in
-# Qwen3.6 MTP (multi-token prediction) support. MTP was upstreamed into
-# llama.cpp in llama-cpp-rs v0.2.56 (PR ggml-org/llama.cpp#22673) and
-# the API was finalized in v0.3.0 (`MtpSession`, `LlamaContextType::Mtp`,
-# `LlamaContextParams::with_ctx_type`). The CUDA execution backend is
+# Pinned ahead of the host workspace (host is at =0.2.13). 0.12.0 vendors
+# llama.cpp b12388 (v1.0.0), which adds the LFM3 architecture and the
+# LFM3-Audio encoder / speech decoder (needs llama.cpp >= v0.8.0 / b11960;
+# the first crate to carry that is 0.10.0). Note the crate version is NOT
+# the llama.cpp version: llama-cpp-4 0.8.0 vendors llama.cpp v0.6.0.
+# `mtmd` enables the multimodal (audio in / speech out) API. Qwen3.6 MTP
+# support (`MtpSession`, `LlamaContextType::Mtp`) has been present since
+# 0.3.0. The CUDA execution backend is
 # always on for the plugin — consumers building on machines without the
 # CUDA toolkit will need to either disable `cuda` here or have CUDA
 # available at link time (see README).
-llama-cpp-4 = { version = "0.3.0", features = ["cuda"] }
-llama-cpp-sys-4 = { version = "0.3", features = ["cuda"] }
+llama-cpp-4 = { version = "0.12.0", features = ["cuda", "mtmd"] }
+llama-cpp-sys-4 = { version = "0.12.0", features = ["cuda", "mtmd"] }
 encoding_rs = "0.8"
+# Resamples `RuntimeData::Audio` input to the mmproj audio encoder's rate.
+rubato = "0.15"
 minijinja = { version = "2", default-features = false, features = [
     "builtins",
     "loader",
@@ -72,3 +84,7 @@ minijinja = { version = "2", default-features = false, features = [
     "json",
 ] }
 minijinja-contrib = { version = "2", default-features = false, features = ["pycompat"] }
+
+[dev-dependencies]
+# Examples only: surface the node's tracing output (RUST_LOG=info|warn).
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
