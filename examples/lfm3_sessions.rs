@@ -254,5 +254,67 @@ async fn main() -> Res<()> {
     check("d3 (mid-generation, ~3.5 s heard): truncated reply kept", h.last().map(|m| m["role"] == "assistant").unwrap_or(false) && !kept.is_empty());
     let q = say(&n, "d3", "Please continue the story.").await?;
     check("d3: continues without a rebuild (see n_reused)", !q.text.is_empty());
+    drop(n);
+
+    // E. Host-pipeline integration (desk-call): one GPU, Kokoro-style speech
+    //    metadata, the playout hold, and a coordinator barge-in — the host
+    //    drops the in-flight call, then sends the `barge_in` aux envelope.
+    println!("\n[E] host integration: main_gpu, speech_end, playout hold, coordinator barge");
+    let n = node(model, mmproj, json!({ "backend": { "gpu_offload": "all", "main_gpu": 1 }, "playout_latency_ms": 300 })).await?;
+    let t0 = Instant::now();
+    let mut kinds: Vec<String> = Vec::new();
+    let mut epochs = Vec::new();
+    let mut first_audio = None;
+    let mut audio_s = 0.0f32;
+    n.process_streaming(RuntimeData::Text("Say hello in one short sentence.".into()), Some("e1".into()), |rd| {
+        match &rd {
+            RuntimeData::Text(s) => kinds.push(format!("text:{}", split_text_str(s).1)),
+            RuntimeData::Audio { samples, sample_rate, metadata, .. } => {
+                first_audio.get_or_insert(t0.elapsed());
+                audio_s += samples.len() as f32 / *sample_rate as f32;
+                if let Some(m) = metadata {
+                    epochs.push((m["speech_epoch"].as_u64(), m["pts_us"].as_u64()));
+                }
+                kinds.push("audio".into());
+            }
+            RuntimeData::Json(v) => kinds.push(format!("json:{}", v["kind"].as_str().unwrap_or("?"))),
+            _ => {}
+        }
+        Ok(())
+    })
+    .await?;
+    let total = t0.elapsed();
+    let last = kinds.last().cloned().unwrap_or_default();
+    let n_sentinels = kinds.iter().filter(|k| k.contains("<|text_end|>")).count();
+    println!("  first audio {first_audio:?}, {audio_s:.2} s speech, call returned after {total:?}; last = {last:?}");
+    check("e: <|text_end|> is one chunk, last", last == "text:<|text_end|>" && n_sentinels == 1);
+    check("e: speech_end precedes it", kinds.iter().rev().nth(1).map(|k| k == "json:speech_end").unwrap_or(false));
+    check("e: audio stamped (epoch 0, pts from 0)", epochs.first() == Some(&(Some(0), Some(0))));
+    let hold_until = first_audio.unwrap_or_default() + Duration::from_millis(300) + Duration::from_secs_f32(audio_s);
+    check("e: <|text_end|> held until playout", total + Duration::from_millis(30) >= hold_until);
+
+    // Host-style barge: drop the call ~2.5 s into a long reply, then the aux envelope.
+    let dropped = tokio::time::timeout(Duration::from_millis(2500), turn(&n, "e1", RuntimeData::Text(story.into()))).await;
+    check("e: call dropped mid-reply", dropped.is_err());
+    n.process_control_message(
+        RuntimeData::Json(json!({ "__aux_port__": "barge_in", "payload": { "text": "barge" } })),
+        Some("e1".into()),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await; // resolved asynchronously, like the host
+    let h = history(&n, "e1").await?;
+    let roles: Vec<&str> = h.iter().filter_map(|m| m["role"].as_str()).collect();
+    println!("  history after barge: {roles:?}; last = {:?}", h.last().map(|m| &m["content"]));
+    check("e: barge kept the user turn (no rebuild / no error)", roles.len() >= 4);
+    // The next reply starts a new speech epoch.
+    let mut next_epoch = None;
+    n.process_streaming(RuntimeData::Text("Thanks, that's all.".into()), Some("e1".into()), |rd| {
+        if let RuntimeData::Audio { metadata: Some(m), .. } = &rd {
+            next_epoch.get_or_insert((m["speech_epoch"].as_u64(), m["pts_us"].as_u64()));
+        }
+        Ok(())
+    })
+    .await?;
+    check("e: next reply on epoch 1 from pts 0", next_epoch == Some((Some(1), Some(0))));
     Ok(())
 }
