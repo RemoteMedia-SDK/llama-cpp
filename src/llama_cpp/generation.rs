@@ -257,9 +257,16 @@ pub(crate) enum WorkerRequest {
         session_id: String,
         chat: Arc<Mutex<ChatState>>,
         audio: RawAudio,
+        /// Opening the turn: continue the last user turn, whose reply was
+        /// never heard (`vad_gate`).
+        reopen: bool,
         tools_json: Option<Value>,
         tool_choice: Option<Value>,
         event_tx: mpsc::Sender<TurnEvent>,
+    },
+    /// `vad_gate`: abandon the session's open turn (too short).
+    DropTurn {
+        session_id: String,
     },
     /// The user barged in on the session's reply at `at`.
     BargeIn {
@@ -301,6 +308,62 @@ pub struct LlamaCppGenerationNode {
     interrupts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     office_context: Mutex<HashMap<String, String>>,
     speech: SpeechClocks,
+    /// `vad_gate`: each session's speech state.
+    gates: Mutex<HashMap<String, GateState>>,
+    /// Each session's last turn: when it ended, when its reply's audio was
+    /// released.
+    marks: Mutex<HashMap<String, Arc<Mutex<TurnMark>>>>,
+}
+
+/// A session's last turn, for barge-in and reopening.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TurnMark {
+    pub ended_at: std::time::Instant,
+    /// The reply's first audio left the node (after `release_hold_ms`).
+    pub released_at: Option<std::time::Instant>,
+}
+
+/// `vad_gate`: one session's speech state.
+#[derive(Debug, Default)]
+struct GateState {
+    speaking: bool,
+    /// Frames since the last speech (pre-roll), newest last.
+    preroll: std::collections::VecDeque<RawAudio>,
+    preroll_ms: f64,
+    /// The next frame opens the turn by reopening the last one.
+    reopen_next: bool,
+    /// This turn continues an earlier one (no minimum-length check).
+    carried: bool,
+    /// Speech sent in this turn.
+    sent_ms: f64,
+}
+
+/// What the VAD gate made of an input.
+enum GateStep {
+    /// Taken (a frame, an event): no reply.
+    Consumed,
+    /// The user's turn ended: produce the reply.
+    Reply,
+    /// Not the gate's: handle as usual.
+    Pass,
+}
+
+/// How much of a turn's reply the listener has heard by now: from when its
+/// audio left the node, less the playout latency; 0 if it never left.
+fn heard_since(mark: TurnMark, playout_latency_ms: u64) -> u64 {
+    mark.released_at
+        .map_or(0, |t| (t.elapsed().as_millis() as u64).saturating_sub(playout_latency_ms))
+}
+
+fn audio_ms(a: &RawAudio) -> f64 {
+    a.samples.len() as f64 * 1000.0 / (f64::from(a.sample_rate.max(1)) * f64::from(a.channels.max(1)))
+}
+
+/// A VAD event's `(speech start, speech end)` flags, if `v` is one.
+fn vad_event(v: &Value) -> Option<(bool, bool)> {
+    let start = v.get("is_speech_start").and_then(Value::as_bool);
+    let end = v.get("is_speech_end").and_then(Value::as_bool);
+    (start.is_some() || end.is_some()).then(|| (start.unwrap_or(false), end.unwrap_or(false)))
 }
 
 impl LlamaCppGenerationNode {
@@ -316,6 +379,8 @@ impl LlamaCppGenerationNode {
             interrupts: Arc::new(Mutex::new(HashMap::new())),
             office_context: Mutex::new(HashMap::new()),
             speech: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
+            marks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -426,6 +491,13 @@ impl LlamaCppGenerationNode {
         let RuntimeData::Audio { samples, sample_rate, channels, .. } = data else {
             return Ok(0);
         };
+        let audio = RawAudio { samples: samples.to_vec(), sample_rate: *sample_rate, channels: *channels };
+        self.turn_frame(audio, session_id, false).await
+    }
+
+    /// One frame of the user's streamed turn to the worker (`reopen`: see
+    /// [`WorkerRequest::TurnAudio`]).
+    async fn turn_frame(&self, audio: RawAudio, session_id: &str, reopen: bool) -> Result<usize, Error> {
         let tx = self.worker_tx.get().ok_or_else(|| {
             Error::Execution("LlamaCppGenerationNode worker not running — initialize() was not called".into())
         })?;
@@ -433,7 +505,8 @@ impl LlamaCppGenerationNode {
         tx.send(WorkerRequest::TurnAudio {
             session_id: session_id.to_string(),
             chat: self.session_chat(session_id),
-            audio: RawAudio { samples: samples.to_vec(), sample_rate: *sample_rate, channels: *channels },
+            audio,
+            reopen,
             tools_json: self.resolved_tools_json(),
             tool_choice: self.config.tool_choice.clone(),
             event_tx,
@@ -446,6 +519,104 @@ impl LlamaCppGenerationNode {
             }
         }
         Ok(0)
+    }
+
+    /// `vad_gate`: route a VAD event or an audio frame. Frames between a
+    /// speech start and end stream into the user's turn; frames outside
+    /// speech are pre-roll for the next one.
+    async fn gate_input(&self, data: &RuntimeData, session: &str, gate: super::config::VadGate) -> Result<GateStep, Error> {
+        match data {
+            RuntimeData::Audio { samples, sample_rate, channels, .. } => {
+                let audio = RawAudio { samples: samples.to_vec(), sample_rate: *sample_rate, channels: *channels };
+                let reopen = {
+                    let mut gates = self.gates.lock().unwrap();
+                    let g = gates.entry(session.to_string()).or_default();
+                    if !g.speaking {
+                        g.preroll_ms += audio_ms(&audio);
+                        g.preroll.push_back(audio);
+                        while g.preroll.len() > 1 && g.preroll_ms - audio_ms(&g.preroll[0]) >= gate.preroll_ms as f64 {
+                            let old = g.preroll.pop_front().expect("len > 1");
+                            g.preroll_ms -= audio_ms(&old);
+                        }
+                        return Ok(GateStep::Consumed);
+                    }
+                    g.sent_ms += audio_ms(&audio);
+                    std::mem::take(&mut g.reopen_next)
+                };
+                self.turn_frame(audio, session, reopen).await?;
+                Ok(GateStep::Consumed)
+            }
+            RuntimeData::Json(v) => {
+                let Some((start, end)) = vad_event(v) else {
+                    // An utterance flush is the VAD's business here.
+                    return Ok(if is_utterance_flush(v) { GateStep::Consumed } else { GateStep::Pass });
+                };
+                if start {
+                    // Reopen when the barge-in this speech causes rolls the
+                    // last reply back (less of it heard than
+                    // `barge_in_keep_min_ms`, by the barge-in's own measure)
+                    // and the pause was short: the reply leaves the
+                    // conversation, so the speech either side of it is one
+                    // turn.
+                    let latency = self.config.playout_latency_ms.unwrap_or(0);
+                    let keep_min = self.config.barge_in_keep_min_ms;
+                    let reopen = self.marks.lock().unwrap().get(session).is_some_and(|m| {
+                        let m = *m.lock().unwrap();
+                        heard_since(m, latency) < keep_min
+                            && m.ended_at.elapsed().as_millis() < u128::from(gate.reopen_ms)
+                    });
+                    let frames: Vec<RawAudio> = {
+                        let mut gates = self.gates.lock().unwrap();
+                        let g = gates.entry(session.to_string()).or_default();
+                        if g.speaking {
+                            return Ok(GateStep::Consumed);
+                        }
+                        g.speaking = true;
+                        g.carried = reopen;
+                        g.reopen_next = reopen;
+                        g.preroll_ms = 0.0;
+                        let frames: Vec<RawAudio> = g.preroll.drain(..).collect();
+                        g.sent_ms = frames.iter().map(audio_ms).sum();
+                        frames
+                    };
+                    if reopen {
+                        self.marks.lock().unwrap().remove(session);
+                        info!(session = %session, "vad gate: speech resumed before the reply was established; reopening the turn");
+                    }
+                    for (i, frame) in frames.into_iter().enumerate() {
+                        self.turn_frame(frame, session, reopen && i == 0).await?;
+                        if i == 0 {
+                            self.gates.lock().unwrap().entry(session.to_string()).or_default().reopen_next = false;
+                        }
+                    }
+                }
+                if end {
+                    let (speaking, carried, sent_ms) = {
+                        let mut gates = self.gates.lock().unwrap();
+                        let g = gates.entry(session.to_string()).or_default();
+                        let was = (g.speaking, g.carried, g.sent_ms);
+                        g.speaking = false;
+                        g.carried = false;
+                        g.reopen_next = false;
+                        g.sent_ms = 0.0;
+                        was
+                    };
+                    if !speaking {
+                        return Ok(GateStep::Consumed);
+                    }
+                    if !carried && sent_ms < gate.min_speech_ms as f64 {
+                        info!(session = %session, sent_ms, "vad gate: speech too short for a turn; dropped");
+                        if let Some(tx) = self.worker_tx.get() {
+                            let _ = tx.send(WorkerRequest::DropTurn { session_id: session.to_string() }).await;
+                        }
+                        return Ok(GateStep::Consumed);
+                    }
+                    return Ok(GateStep::Reply);
+                }
+                Ok(GateStep::Consumed)
+            }
+            _ => Ok(GateStep::Pass),
+        }
     }
 
     /// The user barged in on `session_id`'s reply: stop it, and let the
@@ -691,7 +862,15 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
             return Ok(0);
         }
         let streams_turns = self.config.audio_turns == super::config::AudioTurns::Stream;
-        if streams_turns {
+        let mut gated_end = false;
+        if let Some(gate) = self.config.vad_gate {
+            match self.gate_input(&data, session_key, gate).await? {
+                GateStep::Consumed => return Ok(0),
+                GateStep::Reply => gated_end = true,
+                GateStep::Pass => {}
+            }
+        }
+        if streams_turns && !gated_end {
             if let RuntimeData::Audio { .. } = &data {
                 return self.turn_audio(&data, session_key).await;
             }
@@ -706,6 +885,7 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
             }
         }
         let mut input = match &data {
+            _ if gated_end => TurnInput { stream_end: true, ..TurnInput::default() },
             RuntimeData::Json(v)
                 if streams_turns
                     && (v.get("kind").and_then(Value::as_str) == Some("audio_stream_end")
@@ -742,6 +922,12 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
             flag.clone()
         };
 
+        // This turn's mark: when it ended, and (set as its reply's audio
+        // leaves) when the reply was released.
+        let ended_at = std::time::Instant::now();
+        let mark = Arc::new(Mutex::new(TurnMark { ended_at, released_at: None }));
+        self.marks.lock().unwrap().insert(session_key.to_string(), mark.clone());
+
         let tools_json = self.resolved_tools_json();
         let tool_choice = self.config.tool_choice.clone();
         let events = self
@@ -764,6 +950,11 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
                 clocks: &self.speech,
                 session: session_key,
                 playout_latency_ms: self.config.playout_latency_ms,
+                hold_until: self
+                    .config
+                    .release_hold_ms
+                    .map(|ms| ended_at + std::time::Duration::from_millis(ms)),
+                mark: Some(mark),
             },
         )
         .await?;
@@ -792,8 +983,13 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
                     .entry(session.to_string())
                     .or_default()
                     .barge();
-                info!(session = %session, "LlamaCppGenerationNode: barge-in from the coordinator");
-                self.barge_in(session, None, false).await?;
+                // Heard: from when the reply's audio left the node (after any
+                // release hold), less the playout latency; nothing if it
+                // never left.
+                let latency = self.config.playout_latency_ms.unwrap_or(0);
+                let heard = self.marks.lock().unwrap().get(session).map(|m| heard_since(*m.lock().unwrap(), latency));
+                info!(session = %session, heard_ms = ?heard, "LlamaCppGenerationNode: barge-in from the coordinator");
+                self.barge_in(session, heard, false).await?;
                 return Ok(true);
             }
         }
@@ -1175,15 +1371,21 @@ fn handle_request<'a>(
                 }
             }
         }
-        WorkerRequest::TurnAudio { session_id, chat, audio, tools_json, tool_choice, event_tx } => {
-            let chat_guard = lock_chat(&chat);
+        WorkerRequest::TurnAudio { session_id, chat, audio, reopen, tools_json, tool_choice, event_tx } => {
+            let mut chat_guard = lock_chat(&chat);
             let slot = slots.get(&session_id, ctx);
+            let carried = if reopen && slot.state.open_turn.is_none() {
+                reopen_last_turn(slot, &mut chat_guard)
+            } else {
+                None
+            };
             let r = super::audio_turn::push_frame(
                 env,
                 slot,
                 ctx,
                 &chat_guard.messages,
                 &audio,
+                carried.as_deref().map(Vec::as_slice),
                 tools_json.as_ref(),
                 tool_choice.as_ref(),
             );
@@ -1192,6 +1394,13 @@ fn handle_request<'a>(
                 slot.state.open_turn = None;
                 slot.reset(ctx);
                 let _ = event_tx.blocking_send(TurnEvent::Error(e));
+            }
+        }
+        WorkerRequest::DropTurn { session_id } => {
+            if let Some(slot) = slots.get_existing(&session_id) {
+                if super::audio_turn::drop_turn(slot) {
+                    debug!(session = %session_id, "audio turn: dropped");
+                }
             }
         }
         WorkerRequest::StreamAudio { session_id, audio, event_tx } => {
@@ -1247,6 +1456,31 @@ fn handle_request<'a>(
             info!(session = %session_id, kept_system, "llama.cpp worker: session reset");
         }
     }
+}
+
+/// `vad_gate`: the user went on speaking before the last reply was heard.
+/// Take that reply and the user's turn out of the history; the turn's audio
+/// starts the reopened turn. `None` (nothing to reopen) when the history
+/// does not end with that turn.
+fn reopen_last_turn(slot: &mut SessionSlot<'_>, chat: &mut ChatState) -> Option<Clip> {
+    // Nothing of the reply was heard: it goes, whether or not a barge-in
+    // already resolved it (a later one finds nothing left to resolve).
+    if let Some(rec) = slot.state.reply.take() {
+        if rec.committed
+            && chat.messages.len() == rec.assistant_index + 1
+            && chat.messages[rec.assistant_index].role == "assistant"
+        {
+            chat.messages.pop();
+        }
+    }
+    let last = chat.messages.last()?;
+    if last.role != "user" || last.audio.len() != 1 || last.content != super::audio::media_marker() {
+        warn!("audio turn: the last turn is not a spoken user turn; not reopening it");
+        return None;
+    }
+    let clip = chat.messages.pop()?.audio.pop()?;
+    info!(carried_ms = clip.len() as u64 * 1000 / 16_000, "audio turn: reopened; its earlier speech carried over");
+    Some(clip)
 }
 
 /// Resolve a barge-in on the session's last reply: roll it back if less
@@ -1963,6 +2197,32 @@ struct SpeechOut<'a> {
     clocks: &'a SpeechClocks,
     session: &'a str,
     playout_latency_ms: Option<u64>,
+    /// `release_hold_ms`: emit nothing before this.
+    hold_until: Option<std::time::Instant>,
+    /// Stamped with the release time when the first audio leaves.
+    mark: Option<Arc<Mutex<TurnMark>>>,
+}
+
+/// Collect `events` until `deadline` (or until they end, then still wait
+/// for it). Returns what arrived and whether the stream has ended.
+async fn hold_events(
+    events: &mut mpsc::Receiver<TurnEvent>,
+    deadline: std::time::Instant,
+) -> (std::collections::VecDeque<TurnEvent>, bool) {
+    let deadline = tokio::time::Instant::from_std(deadline);
+    let mut held = std::collections::VecDeque::new();
+    loop {
+        tokio::select! {
+            ev = events.recv() => match ev {
+                Some(ev) => held.push_back(ev),
+                None => {
+                    tokio::time::sleep_until(deadline).await;
+                    return (held, true);
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => return (held, false),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1983,8 +2243,28 @@ where
     let mut stripper = ToolCallStripper::new();
     let mut empty_registry_warned = false;
     let mut spoke = false;
+    // When the first audio left (after the hold), for the playout hold.
+    let mut first_emit: Option<std::time::Instant> = None;
 
-    while let Some(event) = events.recv().await {
+    // The release hold: nothing leaves before it ends. A call dropped
+    // meanwhile has emitted nothing.
+    let (mut held, mut ended) = match speech.hold_until {
+        Some(deadline) => hold_events(&mut events, deadline).await,
+        None => (Default::default(), false),
+    };
+
+    loop {
+        let event = match held.pop_front() {
+            Some(ev) => ev,
+            None if ended => break,
+            None => match events.recv().await {
+                Some(ev) => ev,
+                None => {
+                    ended = true;
+                    continue;
+                }
+            },
+        };
         match event {
             TurnEvent::Chunk(piece) => {
                 let emitted = stripper.push(&piece);
@@ -2030,6 +2310,13 @@ where
                     .or_default()
                     .stamp(samples.len(), sample_rate);
                 spoke = true;
+                if first_emit.is_none() {
+                    let now = std::time::Instant::now();
+                    first_emit = Some(now);
+                    if let Some(mark) = &speech.mark {
+                        mark.lock().unwrap().released_at.get_or_insert(now);
+                    }
+                }
                 callback(audio_to_runtime_data(samples, sample_rate, meta))?;
                 count += 1;
             }
@@ -2072,7 +2359,9 @@ where
                 // treats speech during it as barge-in (which cancels this
                 // wait along with the call).
                 if let (Some(latency), Some(p)) = (speech.playout_latency_ms, playout) {
-                    let done = p.first_audio_at + std::time::Duration::from_millis(latency + p.audio_ms);
+                    // Playback starts when the audio left: after the hold.
+                    let start = first_emit.map_or(p.first_audio_at, |t| t.max(p.first_audio_at));
+                    let done = start + std::time::Duration::from_millis(latency + p.audio_ms);
                     tokio::time::sleep_until(tokio::time::Instant::from_std(done)).await;
                 }
                 callback(RuntimeData::Text("<|text_end|>".to_string()))?;
@@ -2810,6 +3099,15 @@ mod tests {
     }
 
     async fn run_stream(events: Vec<TurnEvent>, latency: Option<u64>) -> Vec<(std::time::Duration, RuntimeData)> {
+        run_stream_held(events, latency, None, None).await
+    }
+
+    async fn run_stream_held(
+        events: Vec<TurnEvent>,
+        latency: Option<u64>,
+        hold_ms: Option<u64>,
+        mark: Option<Arc<Mutex<TurnMark>>>,
+    ) -> Vec<(std::time::Duration, RuntimeData)> {
         let (tx, rx) = mpsc::channel(64);
         for e in events {
             tx.send(e).await.unwrap();
@@ -2822,9 +3120,84 @@ mod tests {
             out.push((t0.elapsed(), rd));
             Ok(())
         };
-        let speech = SpeechOut { clocks: &clocks, session: "s", playout_latency_ms: latency };
+        let speech = SpeechOut {
+            clocks: &clocks,
+            session: "s",
+            playout_latency_ms: latency,
+            hold_until: hold_ms.map(|ms| t0 + std::time::Duration::from_millis(ms)),
+            mark,
+        };
         stream_events_with_tool_dispatch(rx, &[], TEXT_CHANNEL_DEFAULT, &mut cb, speech).await.unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn release_hold_emits_nothing_before_it_ends() {
+        let mark = Arc::new(Mutex::new(TurnMark { ended_at: std::time::Instant::now(), released_at: None }));
+        let out = run_stream_held(
+            vec![
+                TurnEvent::Chunk("Hi.".into()),
+                TurnEvent::Audio { samples: vec![0.0; 240], sample_rate: 24_000 },
+                TurnEvent::End { playout: None },
+            ],
+            None,
+            Some(120),
+            Some(mark.clone()),
+        )
+        .await;
+        let (t_first, _) = out.first().expect("output");
+        assert!(*t_first >= std::time::Duration::from_millis(115), "emitted at {t_first:?}");
+        assert!(mark.lock().unwrap().released_at.is_some(), "audio release is stamped");
+        assert!(matches!(&out.last().unwrap().1, RuntimeData::Text(s) if s == "<|text_end|>"));
+    }
+
+    #[tokio::test]
+    async fn a_call_dropped_in_the_hold_releases_nothing() {
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(TurnEvent::Audio { samples: vec![0.0; 240], sample_rate: 24_000 }).await.unwrap();
+        let clocks: SpeechClocks = Mutex::new(HashMap::new());
+        let mark = Arc::new(Mutex::new(TurnMark { ended_at: std::time::Instant::now(), released_at: None }));
+        let mut emitted = 0usize;
+        let mut cb = |_rd: RuntimeData| -> Result<(), Error> {
+            emitted += 1;
+            Ok(())
+        };
+        let speech = SpeechOut {
+            clocks: &clocks,
+            session: "s",
+            playout_latency_ms: None,
+            hold_until: Some(std::time::Instant::now() + std::time::Duration::from_millis(300)),
+            mark: Some(mark.clone()),
+        };
+        // The host drops the call (a barge-in) 50 ms into the hold.
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            stream_events_with_tool_dispatch(rx, &[], TEXT_CHANNEL_DEFAULT, &mut cb, speech),
+        )
+        .await;
+        assert!(r.is_err(), "still holding");
+        assert_eq!(emitted, 0);
+        assert!(mark.lock().unwrap().released_at.is_none());
+        drop(tx);
+    }
+
+    #[test]
+    fn nothing_is_heard_until_the_playout_latency_has_passed() {
+        let now = std::time::Instant::now();
+        let unreleased = TurnMark { ended_at: now, released_at: None };
+        assert_eq!(heard_since(unreleased, 1200), 0);
+        let just_released = TurnMark { ended_at: now, released_at: Some(now) };
+        assert_eq!(heard_since(just_released, 1200), 0);
+        let long_ago = TurnMark { ended_at: now, released_at: now.checked_sub(std::time::Duration::from_millis(2000)) };
+        assert!(heard_since(long_ago, 1200) >= 800);
+    }
+
+    #[test]
+    fn vad_events_are_recognised() {
+        assert_eq!(vad_event(&serde_json::json!({"is_speech_start": true, "is_speech_end": false})), Some((true, false)));
+        assert_eq!(vad_event(&serde_json::json!({"is_speech_start": false, "is_speech_end": true})), Some((false, true)));
+        assert_eq!(vad_event(&serde_json::json!({"has_speech": true, "is_speech_start": false, "is_speech_end": false})), Some((false, false)));
+        assert_eq!(vad_event(&serde_json::json!({"text": "hi"})), None);
     }
 
     fn texts(out: &[(std::time::Duration, RuntimeData)]) -> Vec<String> {

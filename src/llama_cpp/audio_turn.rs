@@ -39,6 +39,8 @@ pub(crate) struct OpenTurn<'a> {
 }
 
 /// Feed one frame of the session's user turn, opening the turn first.
+/// `carried`: audio at the encoder rate that the turn starts with, when it
+/// is opened (a reopened turn's earlier speech).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_frame<'a>(
     env: &Env<'a>,
@@ -46,14 +48,22 @@ pub(crate) fn push_frame<'a>(
     ctx: &mut LlamaContext,
     history: &[ChatMsg],
     audio: &RawAudio,
+    carried: Option<&[f32]>,
     tools_json: Option<&Value>,
     tool_choice: Option<&Value>,
 ) -> Result<(), Error> {
+    let seq = slot.seq;
     if slot.state.open_turn.is_none() {
-        let turn = open(env, slot, ctx, history, audio, tools_json, tool_choice)?;
+        let mut turn = open(env, slot, ctx, history, audio, tools_json, tool_choice)?;
+        if let Some(pcm) = carried.filter(|p| !p.is_empty()) {
+            turn.pcm.extend_from_slice(pcm);
+            if !turn.stream.push(pcm) {
+                return Err(Error::Execution("audio turn: the stream has ended".into()));
+            }
+            pump(&mut turn, ctx, seq)?;
+        }
         slot.state.open_turn = Some(turn);
     }
-    let seq = slot.seq;
     let turn = slot.state.open_turn.as_mut().expect("opened above");
     if !turn.resampler.matches(audio.sample_rate, audio.channels) {
         return Err(Error::Execution(format!(
@@ -67,6 +77,12 @@ pub(crate) fn push_frame<'a>(
         return Err(Error::Execution("audio turn: the stream has ended".into()));
     }
     pump(turn, ctx, seq).map(|_| ())
+}
+
+/// Abandon the session's open turn (too short to be speech). The cache is
+/// re-synced from its checkpoints by the next turn.
+pub(crate) fn drop_turn(slot: &mut SessionSlot<'_>) -> bool {
+    slot.state.open_turn.take().is_some()
 }
 
 #[allow(clippy::too_many_arguments)]

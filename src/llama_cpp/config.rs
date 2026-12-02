@@ -174,6 +174,45 @@ pub struct LlamaCppGenerationConfig {
     /// coordinator stays in its speaking phase (and treats user speech as
     /// barge-in) until then — and barge-in "heard" estimates subtract it.
     pub playout_latency_ms: Option<u64>,
+
+    /// Hold a reply's output this long after its turn ends before emitting
+    /// any of it. The reply is generated meanwhile, so it is ready when the
+    /// hold ends; a call cancelled during the hold (the user went on
+    /// speaking after a pause) emits nothing. With `vad_gate` such a turn
+    /// is reopened and continues.
+    pub release_hold_ms: Option<u64>,
+
+    /// `audio_turns: "stream"` driven by a VAD's events. See [`VadGate`].
+    pub vad_gate: Option<VadGate>,
+}
+
+/// Streamed user turns delimited by a voice-activity detector's events
+/// (`{"is_speech_start": .., "is_speech_end": ..}`, as `SileroVADNode`
+/// emits before each audio chunk), on the same input as the audio: frames
+/// between a speech start and end are the user's turn, a speech end
+/// produces the reply. Frames outside speech are kept as pre-roll.
+///
+/// A speech start shortly after a turn whose reply the resulting barge-in
+/// rolls back (less heard than `barge_in_keep_min_ms`) reopens that turn:
+/// its audio is carried into the new one, so a pause mid-sentence costs no
+/// re-read of the sentence, and with `release_hold_ms` (and the playout
+/// latency) a short pause no audible false start either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VadGate {
+    /// Audio before a speech start that is put at the start of the turn.
+    pub preroll_ms: u64,
+    /// A speech start this soon after a turn's end, with the reply to be
+    /// rolled back, reopens the turn.
+    pub reopen_ms: u64,
+    /// A turn with less speech than this is dropped (noise).
+    pub min_speech_ms: u64,
+}
+
+impl Default for VadGate {
+    fn default() -> Self {
+        Self { preroll_ms: 300, reopen_ms: 3000, min_speech_ms: 300 }
+    }
 }
 
 /// How audio input forms user turns (chat / speech response modes).
@@ -283,6 +322,8 @@ impl Default for LlamaCppGenerationConfig {
             barge_in_keep_min_ms: 2000,
             barge_in_checkpoint_ms: 1000,
             playout_latency_ms: None,
+            release_hold_ms: None,
+            vad_gate: None,
         }
     }
 }
@@ -333,6 +374,9 @@ impl LlamaCppGenerationConfig {
                     self.response_mode
                 ));
             }
+        }
+        if self.vad_gate.is_some() && self.audio_turns != AudioTurns::Stream {
+            return Err("vad_gate needs audio_turns \"stream\"".to_string());
         }
         Ok(())
     }

@@ -98,6 +98,22 @@ pub(crate) fn best_match<'a>(
         .map(|(i, _)| i)
 }
 
+/// Append `item` (newest last), first dropping one with the same label (same
+/// text, same clips by identity), then the oldest past [`MAX_CHECKPOINTS`].
+fn push_bounded<C>(list: &mut Vec<C>, item: C, label: impl Fn(&C) -> &Label) {
+    let new = label(&item);
+    let same = |l: &Label| {
+        l.text == new.text && l.clips.len() == new.clips.len() && l.clips.iter().zip(&new.clips).all(|(a, b)| Arc::ptr_eq(a, b))
+    };
+    if let Some(i) = list.iter().position(|c| same(label(c))) {
+        list.remove(i);
+    }
+    list.push(item);
+    if list.len() > MAX_CHECKPOINTS {
+        list.remove(0);
+    }
+}
+
 /// One session's sequence, checkpoints and mode-specific state.
 pub(crate) struct Slot<T> {
     pub seq: i32,
@@ -107,11 +123,13 @@ pub(crate) struct Slot<T> {
 }
 
 impl<T> Slot<T> {
+    /// Keep `cp` as the newest checkpoint. One already kept for the same
+    /// point (a rolled-back reply's pre-reply checkpoint, pushed again) is
+    /// replaced rather than kept twice, so it does not evict an older one
+    /// that is still needed (the conversation before the user's turn, which
+    /// a reopened turn restores).
     pub(crate) fn push_checkpoint(&mut self, cp: Checkpoint) {
-        self.checkpoints.push(cp);
-        if self.checkpoints.len() > MAX_CHECKPOINTS {
-            self.checkpoints.remove(0);
-        }
+        push_bounded(&mut self.checkpoints, cp, |c| &c.label);
     }
 
     /// The checkpoint labelled exactly `label`, if still kept.
@@ -370,6 +388,25 @@ mod tests {
         // Same samples, different clip: not the same audio turn.
         assert!(!l.is_prefix_of("<s>user A then B", &[clip(1.0)]));
         assert!(!l.is_prefix_of("<s>user X", &[a]));
+    }
+
+    #[test]
+    fn a_checkpoint_pushed_again_does_not_evict_another() {
+        let a = clip(1.0);
+        let mut list: Vec<Label> = Vec::new();
+        let push = |list: &mut Vec<Label>, l: Label| push_bounded(list, l, |l| l);
+        // Before the user's turn, the turn, after the reply ...
+        push(&mut list, Label::new("sys|".into(), vec![]));
+        push(&mut list, Label::new("sys|u1|".into(), vec![a.clone()]));
+        push(&mut list, Label::new("sys|u1|a1|".into(), vec![a.clone()]));
+        // ... then the barge-in rolls the reply back and pushes the turn again.
+        push(&mut list, Label::new("sys|u1|".into(), vec![a.clone()]));
+        let texts: Vec<&str> = list.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["sys|", "sys|u1|a1|", "sys|u1|"]);
+        // A different clip under the same text is another point.
+        push(&mut list, Label::new("sys|u1|".into(), vec![clip(1.0)]));
+        assert_eq!(list.len(), MAX_CHECKPOINTS);
+        assert_eq!(list[0].text, "sys|u1|a1|");
     }
 
     #[test]
