@@ -185,6 +185,13 @@ pub(crate) struct RawAudio {
     pub channels: u32,
 }
 
+/// `{"type":"flush"}`: an utterance accumulator's end-of-utterance signal.
+fn is_utterance_flush(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("flush")
+        && value.get("prompt").is_none()
+        && value.get("text").is_none()
+}
+
 /// Map an incoming envelope to a user turn.
 fn turn_input_from(data: &RuntimeData) -> Result<TurnInput, Error> {
     match data {
@@ -676,20 +683,44 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
                 _ => {}
             }
         }
+        // Control messages on the main input (an utterance accumulator's
+        // speech-start signal, a speculation cancel) are not turns; a barge
+        // arrives through `process_control_message`.
+        if let RuntimeData::ControlMessage { .. } = &data {
+            debug!(session = %session_key, "LlamaCppGenerationNode: control message on the main input ignored");
+            return Ok(0);
+        }
         let streams_turns = self.config.audio_turns == super::config::AudioTurns::Stream;
         if streams_turns {
             if let RuntimeData::Audio { .. } = &data {
                 return self.turn_audio(&data, session_key).await;
             }
         }
+        // An utterance accumulator follows each utterance with
+        // `{"type":"flush"}` (for streaming speech recognisers): the end of
+        // a streamed audio turn, and no turn of its own for a whole clip.
+        if let RuntimeData::Json(v) = &data {
+            if is_utterance_flush(v) && !streams_turns {
+                debug!(session = %session_key, "LlamaCppGenerationNode: utterance flush ignored (whole-clip turns)");
+                return Ok(0);
+            }
+        }
         let mut input = match &data {
             RuntimeData::Json(v)
-                if streams_turns && v.get("kind").and_then(Value::as_str) == Some("audio_stream_end") =>
+                if streams_turns
+                    && (v.get("kind").and_then(Value::as_str) == Some("audio_stream_end")
+                        || is_utterance_flush(v)) =>
             {
                 TurnInput { stream_end: true, ..TurnInput::default() }
             }
             _ => turn_input_from(&data)?,
         };
+        info!(
+            session = %session_key,
+            text = %input.text.chars().take(120).collect::<String>(),
+            audio_ms = input.audio.as_ref().map(|a| a.samples.len() as u64 * 1000 / (a.sample_rate.max(1) as u64 * a.channels.max(1) as u64)),
+            "LlamaCppGenerationNode: user turn"
+        );
 
         // Persistent session: look up or create ChatState from the sessions map.
         if input.audio.is_none() && !input.stream_end {
@@ -2749,6 +2780,14 @@ impl StatefulConversationBackend for LlamaCppGenerationNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utterance_flush_is_not_a_turn() {
+        assert!(is_utterance_flush(&serde_json::json!({ "type": "flush" })));
+        assert!(!is_utterance_flush(&serde_json::json!({ "type": "flush", "text": "hi" })));
+        assert!(!is_utterance_flush(&serde_json::json!({ "kind": "barge_in" })));
+        assert!(!is_utterance_flush(&serde_json::json!({ "prompt": "flush" })));
+    }
 
     #[test]
     fn speech_clock_follows_kokoro_convention() {
