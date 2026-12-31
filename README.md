@@ -290,8 +290,8 @@ no VAD is needed to cut utterances and text streams out mid-sentence:
 
 ### Sessions, cache reuse and barge-in
 
-Each conversation (`session_id`) keeps its own KV sequence across turns —
-up to `max_sessions` (default 4) at once; the context holds
+Each conversation (a node and a `session_id`) keeps its own KV sequence
+across turns, up to `max_sessions` (default 4) at once; the context holds
 `context_size` tokens per session. A turn decodes only what is new since
 the session's last checkpoint (on LFM3-Audio a follow-up prefills in
 ~10–20 ms instead of re-decoding the history). The least recently used
@@ -300,11 +300,67 @@ session is evicted when all are taken; its history is kept and re-decoded
 cache as generated — for spoken replies that is LFM3's own audio, which it
 attends to on later turns.
 
+**Many sessions at once.** The worker advances all running turns
+together: each decode holds the next token of every reply being written
+and a piece of the prompts that are waiting, at most `prompt_step_tokens`
+(default 256) of them while somebody's reply is being written, short
+prompts first. A new session's long prompt therefore doesn't silence the
+others, and an interrupted turn stops at the next step. When all
+`max_sessions` sequences are in the middle of a turn, a new turn waits up
+to `session_wait_ms` (default 10000) for one and is then refused with an
+error; its message is not added to the history.
+
+| | |
+|---|---|
+| Batched across sessions | reading text prompts, writing text replies |
+| One session per step, taking turns with the others | audio input, spoken replies (`tts`, `mixed`, `audio`), `live_asr`, streamed audio turns, everything with an `activation_tap` |
+
+Batched floating point rounds a little differently from a lone run, so
+even at temperature 0 a reply can take another turn where two tokens are
+nearly equally likely.
+
+**Many nodes, one model.** Nodes in one process that name the same model
+file share its weights, and those that also agree on what a context is
+built from share one worker, so a pipeline per caller doesn't load a model
+per caller:
+
+- Must agree to share the worker: `context_size`, `batch_size`,
+  `max_sessions`, `prompt_step_tokens`, `shared_prompts`, `kv_unified`,
+  `backend`, `mmproj_path`, the kind of `response_mode` (text, spoken,
+  `live_asr`) and the layer of `activation_tap`. Nodes that differ get a
+  context of their own next to it, on the same weights if `gpu_offload`
+  is the same.
+- Everything else (system prompt, tools, sampling, `max_tokens`, voice,
+  barge-in rules) stays each node's own. So do the sessions: two nodes that
+  use the same `session_id` have two conversations.
+- `max_sessions` counts the sessions of all nodes on the worker. Set it to
+  the number of callers you expect at once, e.g. 24.
+- The model is loaded once however many nodes start together, and unloaded
+  when the last one is dropped. Keep one node alive to keep it loaded
+  between calls. If loading fails, every waiting node gets the error, and
+  the next one tries again.
+- `share_worker: false` gives a node its own context.
+
+**Shared beginnings.** Sessions that start with exactly the same system
+prompt and tools don't each decode them: the first one does, and the
+others take the result over, on ordinary and on hybrid models. The worker
+keeps the last `shared_prompts` (default 1, 0 = off) such beginnings, each
+in one more sequence. Text replies only. Anything in the system prompt that
+differs per caller (a name, the time) makes it another beginning: put it
+into the conversation instead, e.g. as the first user message.
+
+`{"kind": "get_stats"}` returns the worker's counters (tokens per decode,
+time spent decoding and sampling, evictions, shared beginnings).
+`examples/concurrent_callers.rs` measures 1 to 24 callers, also against a
+llama-server.
+
 Hybrid models like LFM3 (recurrent + sliding-window attention) can't trim
 their state back past the last batch, so rollback points snapshot that
 state (`llama_state_seq_*` with `PARTIAL_ONLY`, < 1 MiB, ~4 ms) and are
 restored before trimming the attention cache — verified bit-exact against
-an uninterrupted decode. Anything that doesn't match a checkpoint (history
+an uninterrupted decode. Where that state is large (tens of MB on some
+hybrids), a snapshot is only taken if it is cheaper than decoding the same
+tokens again, and text turns go back to the end of the previous reply. Anything that doesn't match a checkpoint (history
 edits, `set_context`, eviction) falls back to a rebuild from history.
 
 **Barge-in** (`request_cancel`, `finalize_turn(interrupted)`, or a
@@ -401,15 +457,11 @@ upstream benchmarks) therefore require either (a) using the
 
 This is a mechanical port. Two structural changes worth calling out:
 
-1. **No per-session typed `ChatState`**. The in-tree
-   `LlamaCppGenerationNode` uses the host's
-   `make_session_state` / `try_state` mechanism to keep multi-turn
-   conversation history per session. That surface isn't reachable
-   from the Path-3 FFI boundary, so the plugin constructs a fresh
-   `ChatState` on every `generate()` call (still picks up
-   `system_prompt`). Multi-turn coordination should happen outside
-   the plugin — typically the consumer batches history into the
-   prompt itself.
+1. **Its own session state**. The in-tree `LlamaCppGenerationNode` keeps
+   conversation history in the host's `make_session_state` / `try_state`.
+   That surface isn't reachable from the Path-3 FFI boundary, so the
+   plugin maps session ids to histories itself (see "Sessions, cache reuse
+   and barge-in").
 2. **No `CancelGate` integration**. The in-tree dispatcher takes a
    `ProtectGuard` whenever a `cancelable: false` tool dispatches so
    subsequent `barge_in` envelopes are suppressed for the rest of the

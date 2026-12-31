@@ -279,6 +279,80 @@ impl<T: Default> SessionSlots<T> {
     }
 }
 
+/// Conversation beginnings (instructions and tools) that several sessions
+/// have in common, each held by a sequence of its own. A session that starts
+/// with one gets it by sharing the cells: no decoding and, also for recurrent
+/// state, no copying until the session moves on. Only an exactly equal text
+/// matches, so a session never gets anything it wouldn't have decoded itself.
+pub(crate) struct SharedPrompts {
+    held: Vec<HeldPrompt>,
+    clock: u64,
+    /// Times a session was given one.
+    pub given: u64,
+}
+
+struct HeldPrompt {
+    seq: i32,
+    text: Option<Arc<str>>,
+    n_past: i32,
+    last_used: u64,
+}
+
+impl SharedPrompts {
+    /// Use the sequences `seqs`, which no session may own.
+    pub(crate) fn new(seqs: std::ops::Range<i32>) -> Self {
+        let held = seqs.map(|seq| HeldPrompt { seq, text: None, n_past: 0, last_used: 0 }).collect();
+        Self { held, clock: 0, given: 0 }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Let the empty sequence `seq` start with `text`. Returns its end, or
+    /// `None` if nobody has decoded it yet.
+    pub(crate) fn give(&mut self, ctx: &mut LlamaContext, text: &str, seq: i32) -> Option<i32> {
+        self.clock += 1;
+        let p = self.held.iter_mut().find(|p| p.text.as_deref() == Some(text))?;
+        copy_sequence(ctx, p.seq, seq).ok()?;
+        p.last_used = self.clock;
+        self.given += 1;
+        Some(p.n_past)
+    }
+
+    /// Keep `text`, which is all that `seq` holds, instead of the beginning
+    /// that was used longest ago.
+    pub(crate) fn keep(&mut self, ctx: &mut LlamaContext, text: Arc<str>, seq: i32, n_past: i32) {
+        self.clock += 1;
+        let clock = self.clock;
+        let Some(p) = self.held.iter_mut().min_by_key(|p| p.last_used) else { return };
+        let _ = ctx.clear_kv_cache_seq(Some(p.seq as u32), None, None);
+        p.text = None;
+        if copy_sequence(ctx, seq, p.seq).is_ok() {
+            (p.text, p.n_past, p.last_used) = (Some(text), n_past, clock);
+        }
+    }
+
+    /// Give the cells back; `false` if there were none.
+    pub(crate) fn clear(&mut self, ctx: &mut LlamaContext) -> bool {
+        let mut any = false;
+        for p in self.held.iter_mut().filter(|p| p.text.is_some()) {
+            let _ = ctx.clear_kv_cache_seq(Some(p.seq as u32), None, None);
+            p.text = None;
+            any = true;
+        }
+        any
+    }
+}
+
+/// Always the whole sequence: some hybrid caches abort on a part of one.
+fn copy_sequence(ctx: &mut LlamaContext, from: i32, to: i32) -> Result<(), Error> {
+    #[cfg(test)]
+    trace::copy(from, to);
+    ctx.copy_kv_cache_seq(from, to, None, None)
+        .map_err(|e| Error::Execution(format!("sharing a prompt: {e}")))
+}
+
 /// How far the cache already covers a conversation.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Synced {
@@ -490,6 +564,11 @@ pub(crate) mod trace {
             held.truncate(pos as usize);
             held.push((token, sampled));
         });
+    }
+
+    pub(crate) fn copy(from: i32, to: i32) {
+        let held = get(from);
+        TRACE.with_borrow_mut(|t| t.insert(to, held));
     }
 
     pub(crate) fn get(seq: i32) -> Tokens {

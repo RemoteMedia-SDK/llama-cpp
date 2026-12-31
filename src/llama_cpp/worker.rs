@@ -11,6 +11,10 @@
 //!    of the prompts still being read, into **one** decode, and samples,
 //! 4. advances every spoken reply by one token or audio frame.
 //!
+//! Sessions that begin with the same instructions and tools share them: the
+//! first one reads them, the others wait for that and take them over
+//! ([`SharedPrompts`]).
+//!
 //! Batched: reading text prompts, writing text replies, the few tokens that
 //! close a reply. One at a time, but only a step per round: encoding an audio
 //! clip, one frame of streamed audio, one step of a spoken reply. With an
@@ -41,7 +45,7 @@ use super::generation::{
     user_msg_from, visible_piece, ChatMsg, ChatState, Env, EventSink, NodeSettings, RawAudio, ReplyRecord,
     Slots, TextOut, TurnEvent, TurnInput,
 };
-use super::kv_session::{eval_with_media, rewind, seq_end, tokenize, Checkpoint, Clip, Label, SessionKey};
+use super::kv_session::{eval_with_media, rewind, seq_end, tokenize, Checkpoint, Clip, Label, SessionKey, SharedPrompts};
 use super::speech::Speaker;
 
 /// A session whose streamed audio went quiet for this long may be evicted.
@@ -51,6 +55,9 @@ const OPEN_STREAM_GRACE: Duration = Duration::from_secs(10);
 /// one token again, so a snapshot is taken only once that many tokens would
 /// otherwise have to be repeated.
 const STATE_BYTES_PER_TOKEN: usize = 256 * 1024;
+
+/// A shorter common beginning isn't worth sharing.
+const MIN_SHARED_TOKENS: usize = 32;
 
 /// The session's history and its node's own settings.
 #[derive(Clone)]
@@ -131,6 +138,8 @@ enum Op {
     Media { text: String, clips: Vec<Clip>, start: bool },
     /// The sequence stands exactly at this point of the conversation.
     Mark { label: Label, keep: Keep },
+    /// The sequence holds exactly this beginning, which others can use.
+    Share(Arc<str>),
 }
 
 /// Whether an [`Op::Mark`] becomes a rollback point.
@@ -217,6 +226,8 @@ struct Job<'a> {
     todo: VecDeque<Op>,
     /// End of what is decoded.
     n_past: i32,
+    /// `todo` starts with reading this beginning, unless someone has it.
+    beginning: Option<Arc<str>>,
     /// Prompt of a spoken reply, fed by the speech pipeline itself.
     speech: Option<(String, MtmdAudioOutMode)>,
     /// The conversation including the user's message.
@@ -236,6 +247,9 @@ struct Job<'a> {
 impl Job<'_> {
     /// Tokens that can be decoded next without stopping in between.
     fn readable(&self) -> usize {
+        if self.beginning.is_some() {
+            return 0; // waits for another session to read it
+        }
         let mut n = 0;
         for op in &self.todo {
             match op {
@@ -252,7 +266,7 @@ impl Job<'_> {
     fn reply_follows(&self, n: usize) -> bool {
         let left = self.todo.iter().map(|op| match op {
             Op::Tokens(t) => t.len(),
-            Op::Mark { .. } => 0,
+            Op::Mark { .. } | Op::Share(_) => 0,
             Op::Media { .. } => usize::MAX / 4,
         });
         matches!(self.phase, Phase::Reading) && self.speech.is_none() && left.sum::<usize>() == n
@@ -290,6 +304,7 @@ pub(crate) struct Worker<'a> {
     // declared, and so dropped, before the context.
     jobs: Vec<Job<'a>>,
     slots: Slots<'a>,
+    prompts: SharedPrompts,
     queue: VecDeque<Queued>,
     batch: LlamaBatch,
     ctx: LlamaContext<'a>,
@@ -307,11 +322,13 @@ impl<'a> Worker<'a> {
         tap: Option<&'a mut TensorCapture>,
         shared: super::generation::Shared<'a>,
         n_sessions: usize,
+        prompts: SharedPrompts,
         limits: Limits,
     ) -> Self {
         Self {
             jobs: Vec::new(),
             slots: Slots::new(n_sessions),
+            prompts,
             queue: VecDeque::new(),
             batch: LlamaBatch::new(limits.batch, 1),
             ctx,
@@ -555,6 +572,7 @@ impl<'a> Worker<'a> {
             phase: Phase::Reading,
             todo: VecDeque::new(),
             n_past: 0,
+            beginning: None,
             speech: None,
             msgs: Vec::new(),
             epoch: 0,
@@ -623,12 +641,27 @@ impl<'a> Worker<'a> {
             let covered = rewind(slot, &mut self.ctx, &base);
             job.n_past = covered.n_past;
             job.n_reused = covered.n_past;
-            let (text, clips) = (&base.text[covered.text_len..], &base.clips[covered.clips..]);
+            let (mut text, clips) = (&base.text[covered.text_len..], &base.clips[covered.clips..]);
+            let mut start = covered.n_past == 0;
+            if start && self.prompts.enabled() {
+                let beginning = env.template.beginning(env.model, &msgs, tools, choice);
+                if let Some(b) = beginning.filter(|b| base.text.starts_with(b.as_str())) {
+                    let tokens = tokenize(env.model, &b, true)?;
+                    if tokens.len() >= MIN_SHARED_TOKENS && b.len() < text.len() {
+                        text = &text[b.len()..];
+                        start = false;
+                        let b: Arc<str> = b.into();
+                        job.todo.push_back(Op::Tokens(tokens));
+                        job.todo.push_back(Op::Share(b.clone()));
+                        job.beginning = Some(b);
+                    }
+                }
+            }
             if !text.is_empty() {
                 job.todo.push_back(if clips.is_empty() {
-                    Op::Tokens(tokenize(env.model, text, covered.n_past == 0)?)
+                    Op::Tokens(tokenize(env.model, text, start)?)
                 } else {
-                    Op::Media { text: text.to_string(), clips: clips.to_vec(), start: covered.n_past == 0 }
+                    Op::Media { text: text.to_string(), clips: clips.to_vec(), start }
                 });
             }
             // Where a point costs a state snapshot, a text turn does without:
@@ -709,6 +742,9 @@ impl<'a> Worker<'a> {
                 self.interrupt(i);
             }
         }
+        for i in 0..self.jobs.len() {
+            self.take_beginning(i);
+        }
         self.each(|w, i| w.settle(i));
         self.read_one_clip();
         self.decode_together();
@@ -745,6 +781,33 @@ impl<'a> Worker<'a> {
         }
         let key = job.conv.key.clone();
         self.reset_slot(&key);
+    }
+
+    /// Take over the common beginning of job `i` if it has been read, or let
+    /// the job read it unless another one is doing so.
+    fn take_beginning(&mut self, i: usize) {
+        let Some(text) = self.jobs[i].beginning.clone().filter(|_| !self.jobs[i].finished) else {
+            return;
+        };
+        if let Some(n_past) = self.prompts.give(&mut self.ctx, &text, self.jobs[i].seq) {
+            let job = &mut self.jobs[i];
+            job.beginning = None;
+            // Reading and sharing it.
+            job.todo.drain(..2);
+            job.n_past = n_past;
+            job.n_reused = n_past;
+            job.n_prompt -= n_past;
+            if let Some(slot) = self.slots.get(&job.conv.key).filter(|_| job.env.trims) {
+                slot.push_checkpoint(Checkpoint::mark(Label::new(text.to_string(), Vec::new()), n_past));
+            }
+            return;
+        }
+        let being_read = self.jobs.iter().any(|j| {
+            !j.finished && j.beginning.is_none() && matches!(j.todo.get(1), Some(Op::Share(t)) if *t == text)
+        });
+        if !being_read {
+            self.jobs[i].beginning = None;
+        }
     }
 
     /// The caller interrupted or hung up: stop here. A barge-in request
@@ -804,6 +867,10 @@ impl<'a> Worker<'a> {
                     let Some(Op::Mark { label, keep }) = job.todo.pop_front() else { unreachable!() };
                     let n_past = job.n_past;
                     self.mark(i, label, keep, n_past);
+                }
+                Some(Op::Share(_)) => {
+                    let Some(Op::Share(text)) = job.todo.pop_front() else { unreachable!() };
+                    self.prompts.keep(&mut self.ctx, text, job.seq, job.n_past);
                 }
                 Some(_) => return Ok(()),
                 None => break,
@@ -964,6 +1031,10 @@ impl<'a> Worker<'a> {
         self.stats.decodes += 1;
         self.stats.decode_us += t.elapsed().as_micros() as u64;
         if let Err(e) = result {
+            // The held beginnings' cells may be all that is missing.
+            if matches!(e, DecodeError::NoKvCacheSlot) && self.prompts.clear(&mut self.ctx) {
+                return self.decode(plan);
+            }
             if matches!(e, DecodeError::NoKvCacheSlot) && plan.len() > 1 {
                 // Someone doesn't fit: find out who.
                 for &one in plan {
@@ -1171,6 +1242,7 @@ impl<'a> Worker<'a> {
             "kind": "stats",
             "sessions_cached": self.slots.len(),
             "sessions_evicted": self.slots.evictions,
+            "prompts_shared": self.prompts.given,
             "turns_running": self.jobs.len(),
             "turns_waiting": self.queue.len(),
             "decodes": s.decodes,

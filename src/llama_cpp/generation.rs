@@ -1035,6 +1035,32 @@ impl ChatTemplate {
             .map_err(|e| Error::Execution(format!("chat template apply: {}", e)))
     }
 
+    /// The part of a conversation that every session with this system message
+    /// and these tools starts with: everything before the first user's turn.
+    /// Ends where a control token begins, so that text is cut into the same
+    /// tokens on both sides. `None` if the template gives no such place.
+    pub(crate) fn beginning(
+        &self,
+        model: &llama_cpp_4::model::LlamaModel,
+        msgs: &[ChatMsg],
+        tools: Option<&serde_json::Value>,
+        tool_choice: Option<&serde_json::Value>,
+    ) -> Option<String> {
+        let mut first: Vec<ChatMsg> = msgs.iter().take_while(|m| m.role == "system").cloned().collect();
+        first.push(ChatMsg::text("user", SENTINEL));
+        let rendered = self.render_or_fallback(model, &first, false, tools, tool_choice).ok()?;
+        let head = rendered.split_once(SENTINEL)?.0;
+        let tokens = super::kv_session::tokenize(model, head, true).ok()?;
+        let last = tokens.iter().rposition(|t| {
+            model.token_attr(*t).contains(llama_cpp_4::token_type::LlamaTokenAttr::Control)
+        })?;
+        // (`token_to_str` leaves out a marker that is also the BOS token.)
+        let marker = model.token_get_text(tokens[last]).ok().filter(|m| !m.is_empty())?;
+        let head = &head[..head.rfind(marker)?];
+        let same = super::kv_session::tokenize(model, head, true).ok()? == tokens[..last];
+        (same && !head.is_empty()).then(|| head.to_string())
+    }
+
     /// What the template puts after an assistant reply's content
     /// (`<|im_end|>\n` for ChatML), given the history before the reply.
     pub(crate) fn assistant_closing(

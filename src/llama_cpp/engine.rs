@@ -30,6 +30,7 @@ use tracing::{error, info};
 
 use super::config::{GpuOffload, LlamaCppGenerationConfig, ResponseMode};
 use super::generation::{ChatTemplate, Shared};
+use super::kv_session::SharedPrompts;
 use super::worker::{Limits, Worker, WorkerRequest};
 
 /// What loading came to: whether the model has a "tts" template, or the error.
@@ -77,7 +78,7 @@ fn worker_key(config: &LlamaCppGenerationConfig, node: u64) -> String {
         model_key(config),
         (
             (config.context_size, config.batch_size, config.max_sessions),
-            (config.unified(), config.prompt_step_tokens),
+            (config.unified(), config.prompt_step_tokens, config.prompt_sequences()),
             (config.backend.flash_attention, config.backend.threads, config.backend.threads_batch),
             &config.mmproj_path,
             (config.response_mode.speaks(), config.response_mode == ResponseMode::LiveAsr),
@@ -181,10 +182,11 @@ fn serve(
 
     // One KV sequence per cached session, `context_size` positions each.
     let n_seq = config.max_sessions;
+    let n_prompts = config.prompt_sequences();
     let mut params = LlamaContextParams::default()
         .with_n_ctx(std::num::NonZeroU32::new(config.context_size.saturating_mul(n_seq)))
         .with_n_batch(config.batch_size)
-        .with_n_seq_max(n_seq)
+        .with_n_seq_max(n_seq + n_prompts)
         .with_kv_unified(config.unified());
     if config.backend.flash_attention {
         params = params.with_flash_attn_type(LlamaFlashAttnType::Enabled);
@@ -238,12 +240,13 @@ fn serve(
     report.send_replace(Some(Ok(template.has_tts)));
 
     let shared = Shared { template: &template, model: &model, mtmd: mtmd.as_ref(), trims };
+    let prompts = SharedPrompts::new(n_seq as i32..(n_seq + n_prompts) as i32);
     let limits = Limits {
         batch: config.batch_size as usize,
         context: config.context_size as i32,
         prompt_step: config.prompt_step_tokens as usize,
     };
-    Worker::new(ctx, tap.as_mut(), shared, n_seq as usize, limits).run(inbox);
+    Worker::new(ctx, tap.as_mut(), shared, n_seq as usize, prompts, limits).run(inbox);
     info!("llama.cpp worker: no nodes left, shutting down");
     Ok(())
 }

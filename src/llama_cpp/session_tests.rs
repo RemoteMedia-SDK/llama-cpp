@@ -19,6 +19,7 @@
 use std::sync::Arc;
 
 use llama_cpp_4::context::params::LlamaContextParams;
+use llama_cpp_4::context::LlamaContext;
 use llama_cpp_4::llama_batch::LlamaBatch;
 use llama_cpp_4::model::params::LlamaModelParams;
 use llama_cpp_4::model::LlamaModel;
@@ -156,6 +157,10 @@ async fn cached(node: &LlamaCppGenerationNode, session: &str) -> Tokens {
 
 /// Decode each conversation alone and compare every choice made in it.
 /// Returns the largest distance from the lone model's first choice.
+///
+/// The lone model rounds differently, too, depending on how many tokens it
+/// decodes at once: a 135M model's gaps move by up to 0.4. So each choice is
+/// judged twice and the smaller gap counts.
 fn check_alone(model: &str, conversations: &[(String, Tokens)]) -> f32 {
     let backend = super::backend::get_or_init().unwrap();
     let model = LlamaModel::load_from_file(backend, model, &LlamaModelParams::default().with_n_gpu_layers(0)).unwrap();
@@ -164,34 +169,41 @@ fn check_alone(model: &str, conversations: &[(String, Tokens)]) -> f32 {
         .with_n_threads(2)
         .with_n_threads_batch(2);
     let mut ctx = model.new_context(backend, params).unwrap();
-    let mut worst = 0.0f32;
-    let (mut picks, mut flips) = (0, 0);
+    let mut gaps = Vec::new();
     for (_, tokens) in conversations {
-        ctx.clear_kv_cache_seq(Some(0), None, None).unwrap();
-        let mut batch = LlamaBatch::new(512, 1);
-        for (b, piece) in tokens.chunks(512).enumerate() {
-            batch.clear();
-            for (k, (token, _)) in piece.iter().enumerate() {
-                let at = b * 512 + k;
-                // The logits that chose the next token.
-                let wanted = tokens.get(at + 1).is_some_and(|next| next.1);
-                batch.add(LlamaToken(*token), at as i32, &[0], wanted).unwrap();
-            }
-            ctx.decode(&mut batch).unwrap();
-            for k in 0..piece.len() {
-                let Some(&(next, true)) = tokens.get(b * 512 + k + 1) else { continue };
-                let logits = ctx.get_logits_ith(k as i32);
-                let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let gap = best - logits[next as usize];
-                picks += 1;
-                flips += usize::from(gap > 0.0);
-                worst = worst.max(gap);
-            }
+        let (a, b) = (gaps_alone(&mut ctx, tokens, 512), gaps_alone(&mut ctx, tokens, 17));
+        gaps.extend(a.into_iter().zip(b).map(|(a, b)| a.min(b)));
+    }
+    assert!(!gaps.is_empty(), "nothing was generated in {:?}", conversations.iter().map(|c| &c.0).collect::<Vec<_>>());
+    let worst = gaps.iter().copied().fold(0.0, f32::max);
+    let flips = gaps.iter().filter(|g| **g > 0.0).count();
+    eprintln!("   {} choices, {flips} not the lone model's first, worst by {worst:.3} logits", gaps.len());
+    worst
+}
+
+/// For every picked token: how far the lone model, decoding `size` tokens at
+/// a time, ranks it below its first choice.
+fn gaps_alone(ctx: &mut LlamaContext, tokens: &Tokens, size: usize) -> Vec<f32> {
+    ctx.clear_kv_cache_seq(Some(0), None, None).unwrap();
+    let mut batch = LlamaBatch::new(size, 1);
+    let mut gaps = Vec::new();
+    for (b, piece) in tokens.chunks(size).enumerate() {
+        batch.clear();
+        for (k, (token, _)) in piece.iter().enumerate() {
+            let at = b * size + k;
+            // The logits that chose the next token.
+            let wanted = tokens.get(at + 1).is_some_and(|next| next.1);
+            batch.add(LlamaToken(*token), at as i32, &[0], wanted).unwrap();
+        }
+        ctx.decode(&mut batch).unwrap();
+        for k in 0..piece.len() {
+            let Some(&(next, true)) = tokens.get(b * size + k + 1) else { continue };
+            let logits = ctx.get_logits_ith(k as i32);
+            let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            gaps.push(best - logits[next as usize]);
         }
     }
-    assert!(picks > 0, "nothing was generated in {:?}", conversations.iter().map(|c| &c.0).collect::<Vec<_>>());
-    eprintln!("   {picks} choices, {flips} not the lone model's first, worst by {worst:.3} logits");
-    worst
+    gaps
 }
 
 const QUESTIONS: [&str; 4] =
@@ -480,5 +492,90 @@ fn a_secret_stays_in_its_node() {
         b.process(RuntimeData::Text(tell.clone())).await.unwrap();
         assert_unknown(&c, "call", SECRET, model).await;
         assert!(stat(&c, "sessions_cached").await <= 2);
+    });
+}
+
+/// Instructions long enough to take several rounds to read.
+fn long_system(who: &str) -> String {
+    let rules: String = (1..=25).map(|i| format!("Rule {i}: be polite, be brief, and say so if you don't know. ")).collect();
+    format!("You are the receptionist of {who}. {rules}")
+}
+
+#[test]
+fn sessions_share_a_beginning() {
+    run(async |model| {
+        let ours = json!({ "system_prompt": long_system("the library"), "max_sessions": 6 });
+        let first = node(model, ours.clone()).await;
+        let mut nodes = vec![first.clone()];
+        for _ in 0..3 {
+            nodes.push(node(model, ours.clone()).await);
+        }
+        let mut theirs = ours.clone();
+        theirs["system_prompt"] = long_system("the museum").into();
+        let other = node(model, theirs).await;
+
+        // All at once: one reads it, the others wait for that.
+        let calls: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let n = n.clone();
+                tokio::spawn(async move { say(&n, "call", &format!("Hello, this is caller {i}.")).await })
+            })
+            .collect();
+        for c in calls {
+            assert!(!c.await.unwrap().is_empty());
+        }
+        assert_eq!(stat(&first, "prompts_shared").await, 3);
+        let read = stat(&first, "prompt_tokens").await;
+        let beginning = cached(&first, "call").await.len() as u64;
+        assert!(read < 2 * beginning, "{read} tokens read by four sessions of {beginning}");
+
+        // Another text isn't given to anyone, however similar.
+        say(&other, "call", "Hello.").await;
+        assert_eq!(stat(&first, "prompts_shared").await, 3);
+        let mut held = Vec::new();
+        for (i, n) in nodes.iter().chain([&other]).enumerate() {
+            say(n, "call", QUESTIONS[i % 4]).await;
+            held.push((format!("caller {i}"), cached(n, "call").await));
+        }
+        drop((first, nodes, other));
+        assert!(check_alone(model, &held) < TOLERANCE);
+    });
+}
+
+#[test]
+fn a_beginning_survives_whoever_read_it() {
+    run(async |model| {
+        let ours = json!({ "system_prompt": long_system("the library"), "max_sessions": 3, "prompt_step_tokens": 32, "batch_size": 32 });
+        let a = node(model, ours.clone()).await;
+        let b = node(model, ours.clone()).await;
+        // The reader hangs up halfway; the one waiting for it reads on its own.
+        let a2 = a.clone();
+        let reader = tokio::spawn(async move { say(&a2, "call", &format!("The secret word is {SECRET}.")).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let b2 = b.clone();
+        let waiting = tokio::spawn(async move { say(&b2, "call", "Hello.").await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        reader.abort();
+        assert!(!waiting.await.unwrap().is_empty());
+        // A node goes, too; the beginning stays, and only that.
+        drop(a);
+        let c = node(model, ours.clone()).await;
+        say(&c, "warm", &format!("The secret word is {SECRET}.")).await;
+        c.reset_history("warm").await.unwrap();
+        for s in ["x", "y", "z", "w"] {
+            assert_unknown(&c, s, SECRET, model).await;
+        }
+        assert!(stat(&c, "prompts_shared").await >= 4);
+        drop(b);
+        // Without the feature nothing is shared.
+        let mut off = ours.clone();
+        off["shared_prompts"] = 0.into();
+        let off = node(model, off).await;
+        say(&off, "x", "Hello.").await;
+        say(&off, "y", "Hello.").await;
+        assert_eq!(stat(&off, "prompts_shared").await, 0);
+        assert!(check_alone(model, &[("off".into(), cached(&off, "y").await)]) < TOLERANCE);
     });
 }

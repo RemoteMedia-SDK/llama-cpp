@@ -178,6 +178,13 @@ pub struct LlamaCppGenerationConfig {
     /// replies sooner. Up to `batch_size` when nobody is speaking.
     pub prompt_step_tokens: u32,
 
+    /// How many different conversation beginnings (system prompt and tools)
+    /// the worker keeps, so that a new session starting with one of them
+    /// needn't decode it. Each takes one more sequence: its prompt's cache
+    /// cells and, on hybrid models, one more recurrent state. Needs a
+    /// unified cache; `0` turns it off.
+    pub shared_prompts: u32,
+
     /// One pool of `context_size * max_sessions` cache cells for all
     /// sessions, instead of a separate part for each. The same memory; it
     /// lets llama.cpp compute any mix of sessions in one go. Default: on for
@@ -294,6 +301,7 @@ impl Default for LlamaCppGenerationConfig {
             share_worker: true,
             session_wait_ms: 10_000,
             prompt_step_tokens: 256,
+            shared_prompts: 1,
             kv_unified: None,
         }
     }
@@ -304,6 +312,15 @@ impl LlamaCppGenerationConfig {
     pub fn unified(&self) -> bool {
         self.kv_unified
             .unwrap_or(self.response_mode == ResponseMode::Text && self.activation_tap.is_none())
+    }
+
+    /// Sequences set aside for [`Self::shared_prompts`].
+    pub fn prompt_sequences(&self) -> u32 {
+        if self.unified() && self.response_mode == ResponseMode::Text && self.activation_tap.is_none() {
+            self.shared_prompts
+        } else {
+            0
+        }
     }
 
     /// Validate configuration.
