@@ -888,6 +888,9 @@ fn worker_main(
     if let Some(threads) = config.backend.threads {
         ctx_params = ctx_params.with_n_threads(threads as i32);
     }
+    if let Some(threads) = config.backend.threads_batch.or(config.backend.threads) {
+        ctx_params = ctx_params.with_n_threads_batch(threads as i32);
+    }
     // The speech pipeline turns the last hidden state into each audio frame.
     if config.response_mode.speaks() {
         ctx_params = ctx_params.with_embeddings(true);

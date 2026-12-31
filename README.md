@@ -40,10 +40,12 @@ packages them together.
 
 If you don't have a CUDA-capable build environment:
 
-1. **Build without CUDA**: clone this repo, edit `Cargo.toml` to drop
-   the `features = ["cuda"]` from both `llama-cpp-4` and
-   `llama-cpp-sys-4`, then `cargo build --release`. The resulting
-   plugin runs on CPU only; consumers pass `gpu_offload: "none"`.
+1. **Build without CUDA**: `cuda` is a cargo feature, on by default, so
+   `cargo build --release --no-default-features --features plugin-export`
+   builds a CPU-only plugin (add `llama-cpp-4/native` to tune it for this
+   machine's processor); consumers pass `gpu_offload: "none"`. A crate that
+   links this one with `default-features = false` and wants CUDA must now
+   name the feature: `features = ["cuda"]`.
 2. **Use a prebuilt release asset**: the GitHub release pipeline
    (`.github/workflows/release.yml`) cross-builds platform-specific
    binaries that ship via `release-manifest.json`.

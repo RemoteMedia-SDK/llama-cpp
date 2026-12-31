@@ -43,7 +43,8 @@ pub struct LlamaBackendConfig {
     pub flash_attention: bool,
     /// Number of threads for computation. `0` = auto (all cores).
     pub threads: Option<u32>,
-    /// Number of threads for the background I/O thread. `0` = auto.
+    /// Number of threads for decoding several tokens at once (prompts, and
+    /// steps shared by several sessions). Default: `threads`.
     pub threads_batch: Option<u32>,
 }
 
