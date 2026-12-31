@@ -10,6 +10,13 @@
 //!   llama-server -m model.gguf -ngl 99 -np 24 -c 98304 --jinja --port 8080
 //!   cargo run --release --example concurrent_callers -- model.gguf --server 127.0.0.1:8080
 //!
+//! With pauses, tokens per second say how much was asked for, not how much the
+//! machine can do. `--saturate` measures that: everybody starts at once, asks
+//! three times for a reply that runs to `--max-tokens`, and never pauses.
+//!
+//! `scripts/compare-callers.sh` runs several builds and a llama-server in
+//! turns, several times, and prints `--summary` of all runs.
+//!
 //! `--checkpoints` instead times what a rollback point costs on this model:
 //! saving and restoring the state that can't be trimmed (hybrid and recurrent
 //! models), next to decoding tokens again:
@@ -24,10 +31,14 @@
 //!   --pace F              pauses as a share of real time; 0 = none [1.0]
 //!   --one-node            one node for all callers [one node per caller]
 //!   --no-interrupts       every reply is heard to its end
+//!   --saturate            equal work, no pauses (see above)
+//!   --label NAME          name of this side in the table
+//!   --stats               also print the node's own counters
 //!   --set KEY=JSON        any other node parameter, e.g. --set backend.threads=8 (repeatable)
 //!   --checkpoints         time rollback points and exit
 //!   --show                print the first caller's conversation
 //!   --json FILE           append one JSON line per run
+//!   --summary FILE        pool the runs in such a file, print a table, exit
 //!
 //! Times count from sending the user's words to the first text, and to the end
 //! of the first sentence. Tokens are counted by tokenizing the received text,
@@ -307,6 +318,10 @@ struct Options {
     json: Option<String>,
     show: bool,
     checkpoints: bool,
+    saturate: bool,
+    stats: bool,
+    label: Option<String>,
+    summary: Option<String>,
 }
 
 fn options() -> Res<Options> {
@@ -325,6 +340,10 @@ fn options() -> Res<Options> {
         json: None,
         show: false,
         checkpoints: false,
+        saturate: false,
+        stats: false,
+        label: None,
+        summary: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -339,6 +358,10 @@ fn options() -> Res<Options> {
             "--no-interrupts" => o.interrupts = false,
             "--checkpoints" => o.checkpoints = true,
             "--show" => o.show = true,
+            "--saturate" => o.saturate = true,
+            "--stats" => o.stats = true,
+            "--label" => o.label = Some(value()?),
+            "--summary" => o.summary = Some(value()?),
             "--gpu" => o.gpu = true,
             "--server" => o.server = Some(value()?),
             "--json" => o.json = Some(value()?),
@@ -351,7 +374,7 @@ fn options() -> Res<Options> {
             _ => o.model = a,
         }
     }
-    if o.model.is_empty() {
+    if o.model.is_empty() && o.summary.is_none() {
         return Err("give the model's GGUF file".into());
     }
     Ok(o)
@@ -405,16 +428,20 @@ async fn call(mut side: Side, id: usize, pace: f64, interrupts: bool) -> Res<Vec
     Ok(replies)
 }
 
+/// The same amount of work for every side.
+async fn saturate(mut side: Side) -> Res<Vec<Reply>> {
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        replies.push(side.turn("Please count from one to two hundred in words, and do not stop.", None).await?);
+    }
+    Ok(replies)
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return f64::NAN;
     }
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
-}
-
-fn p50_p95(mut v: Vec<f64>) -> (f64, f64) {
-    v.sort_by(f64::total_cmp);
-    (percentile(&v, 0.5), percentile(&v, 0.95))
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -424,11 +451,13 @@ async fn main() -> Res<()> {
     if o.checkpoints {
         return checkpoints(&o);
     }
+    if let Some(path) = &o.summary {
+        return summary(path);
+    }
     let vocab = Vocab::load(&o.model)?;
-    let label = o.server.as_deref().map_or("node".to_string(), |s| format!("server {s}"));
+    let label = o.label.clone().unwrap_or_else(|| if o.server.is_some() { "server" } else { "node" }.to_string());
 
-    println!("| side | callers | turns | first text p50 / p95 ms | first sentence p50 / p95 ms | tok/s per reply p50 / slowest 5% | tok/s all | load s |");
-    println!("|---|---|---|---|---|---|---|---|");
+    println!("{HEAD}");
     for &n in &o.callers {
         let t_load = Instant::now();
         let slots = o.slots.unwrap_or(n.max(4));
@@ -465,53 +494,118 @@ async fn main() -> Res<()> {
         let calls: Vec<_> = sides
             .into_iter()
             .enumerate()
-            .map(|(id, side)| tokio::spawn(call(side, id, o.pace, o.interrupts)))
+            .map(|(id, side)| {
+                let (pace, interrupts, full) = (o.pace, o.interrupts, o.saturate);
+                tokio::spawn(async move {
+                    if full { saturate(side).await } else { call(side, id, pace, interrupts).await }
+                })
+            })
             .collect();
-        let mut replies = Vec::new();
+        let mut calls_done = Vec::new();
         for (id, c) in calls.into_iter().enumerate() {
-            let of_call = c.await??;
-            for r in of_call.iter().filter(|_| o.show && id == 0) {
+            let replies = c.await??;
+            for r in replies.iter().filter(|_| o.show && id == 0) {
                 eprintln!("  {}{:?}", if r.interrupted { "(cut) " } else { "" }, r.text);
             }
-            replies.extend(of_call);
+            calls_done.push(replies);
         }
         let wall = t0.elapsed().as_secs_f64();
-        drop(shared);
+        if let Some(node) = shared.take().filter(|_| o.stats) {
+            node.process_streaming(json_msg(json!({ "kind": "get_stats" })), Some("stats".into()), |rd| {
+                if let RuntimeData::Json(v) = rd {
+                    eprintln!("{label} {n}: {v}");
+                }
+                Ok(())
+            })
+            .await?;
+        }
 
-        let tokens = |s: &str| vocab.count(s);
         let ms = |d: Option<Duration>| d.map(|d| d.as_secs_f64() * 1000.0);
-        let first = p50_p95(replies.iter().filter_map(|r| ms(r.first_text)).collect());
-        let sentence = p50_p95(replies.iter().filter_map(|r| ms(r.first_sentence)).collect());
+        let first = |f: fn(&Reply) -> Option<Duration>| -> Vec<f64> {
+            calls_done.iter().filter_map(|c| ms(f(c.first()?))).collect()
+        };
+        let later = |f: fn(&Reply) -> Option<Duration>| -> Vec<f64> {
+            calls_done.iter().flat_map(|c| &c[1..]).filter_map(|r| ms(f(r))).collect()
+        };
+        let replies: Vec<&Reply> = calls_done.iter().flatten().collect();
         // Generation speed of one reply, after its first text.
-        let mut speeds: Vec<f64> = replies
+        let speeds: Vec<f64> = replies
             .iter()
             .filter(|r| !r.interrupted)
             .filter_map(|r| {
-                let n = tokens(&r.text) as f64;
+                let n = vocab.count(&r.text) as f64;
                 let secs = (r.total - r.first_text?).as_secs_f64();
                 (n > 8.0 && secs > 0.0).then(|| n / secs)
             })
             .collect();
-        speeds.sort_by(f64::total_cmp);
-        let all: usize = replies.iter().map(|r| tokens(&r.text)).sum();
-        println!(
-            "| {label} | {n} | {} ({} cut, {} silent) | {:.0} / {:.0} | {:.0} / {:.0} | {:.1} / {:.1} | {:.1} | {load_s:.1} |",
-            replies.len(),
-            replies.iter().filter(|r| r.interrupted).count(),
-            replies.iter().filter(|r| r.first_text.is_none()).count(),
-            first.0, first.1, sentence.0, sentence.1,
-            percentile(&speeds, 0.5), percentile(&speeds, 0.05),
-            all as f64 / wall,
-        );
+        let run = json!({
+            "side": label, "callers": n, "saturate": o.saturate, "pace": o.pace, "load_s": load_s, "wall_s": wall,
+            "turns": replies.len(),
+            "cut": replies.iter().filter(|r| r.interrupted).count(),
+            "silent": replies.iter().filter(|r| r.first_text.is_none()).count(),
+            "tokens": replies.iter().map(|r| vocab.count(&r.text)).sum::<usize>(),
+            "text_first_ms": first(|r| r.first_text),
+            "text_later_ms": later(|r| r.first_text),
+            "sentence_first_ms": first(|r| r.first_sentence),
+            "sentence_later_ms": later(|r| r.first_sentence),
+            "reply_tok_s": speeds,
+        });
+        println!("{}", row(&[&run]));
         if let Some(path) = &o.json {
             use std::io::Write;
-            let line = json!({
-                "side": label, "callers": n, "turns": replies.len(), "tokens": all, "wall_s": wall, "load_s": load_s,
-                "first_text_ms": [first.0, first.1], "first_sentence_ms": [sentence.0, sentence.1],
-                "reply_tok_s": [percentile(&speeds, 0.5), percentile(&speeds, 0.05)], "pace": o.pace,
-            });
-            writeln!(std::fs::OpenOptions::new().create(true).append(true).open(path)?, "{line}")?;
+            writeln!(std::fs::OpenOptions::new().create(true).append(true).open(path)?, "{run}")?;
         }
+    }
+    Ok(())
+}
+
+/// Times are p50 / p95 in ms. "First turn" reads the instructions, too.
+const HEAD: &str = "| side | callers | runs | turns (cut, silent) | first turn: text | first turn: sentence \
+| later turns: text | later turns: sentence | tok/s per reply p50 / slowest 5% | reply tokens per run | seconds per run | tok/s all (min – max) |\n\
+|---|---|---|---|---|---|---|---|---|---|---|---|";
+
+/// One table row from runs of the same kind: times of all runs pooled.
+fn row(runs: &[&Value]) -> String {
+    let pooled = |key: &str| -> Vec<f64> {
+        let mut v: Vec<f64> = runs.iter().filter_map(|r| r[key].as_array()).flatten().filter_map(Value::as_f64).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let ms = |key: &str| {
+        let v = pooled(key);
+        format!("{:.0} / {:.0}", percentile(&v, 0.5), percentile(&v, 0.95))
+    };
+    let num = |r: &Value, key: &str| r[key].as_f64().unwrap_or(f64::NAN);
+    let sum = |key: &str| runs.iter().map(|r| num(r, key)).sum::<f64>();
+    let mut rates: Vec<f64> = runs.iter().map(|r| num(r, "tokens") / num(r, "wall_s")).collect();
+    rates.sort_by(f64::total_cmp);
+    let speeds = pooled("reply_tok_s");
+    let k = runs.len() as f64;
+    format!(
+        "| {}{} | {} | {} | {} ({}, {}) | {} | {} | {} | {} | {:.1} / {:.1} | {:.0} | {:.1} | {:.1} ({:.1} – {:.1}) |",
+        runs[0]["side"].as_str().unwrap_or("?"),
+        if runs[0]["saturate"] == true { ", equal work" } else { "" },
+        runs[0]["callers"],
+        runs.len(),
+        sum("turns"), sum("cut"), sum("silent"),
+        ms("text_first_ms"), ms("sentence_first_ms"), ms("text_later_ms"), ms("sentence_later_ms"),
+        percentile(&speeds, 0.5), percentile(&speeds, 0.05),
+        sum("tokens") / k, sum("wall_s") / k,
+        percentile(&rates, 0.5), rates[0], rates[rates.len() - 1],
+    )
+}
+
+/// Runs of the same side, number of callers and mode go into one row.
+fn summary(path: &str) -> Res<()> {
+    let runs: Vec<Value> = std::fs::read_to_string(path)?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    let mut groups: std::collections::BTreeMap<(bool, u64, String), Vec<&Value>> = Default::default();
+    for r in &runs {
+        let key = (r["saturate"] == true, r["callers"].as_u64().unwrap_or(0), r["side"].to_string());
+        groups.entry(key).or_default().push(r);
+    }
+    println!("{HEAD}");
+    for runs in groups.values() {
+        println!("{}", row(runs));
     }
     Ok(())
 }

@@ -352,7 +352,8 @@ into the conversation instead, e.g. as the first user message.
 `{"kind": "get_stats"}` returns the worker's counters (tokens per decode,
 time spent decoding and sampling, evictions, shared beginnings).
 `examples/concurrent_callers.rs` measures 1 to 24 callers, also against a
-llama-server.
+llama-server; `scripts/compare-callers.sh` runs builds and servers in turns
+and prints one table.
 
 Hybrid models like LFM3 (recurrent + sliding-window attention) can't trim
 their state back past the last batch, so rollback points snapshot that
