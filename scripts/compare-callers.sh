@@ -16,10 +16,9 @@
 #   PORT=8391
 set -u
 out=$1 model=$2; shift 2
-callers=${CALLERS:-8,16,24} port=${PORT:-8391} started=$SECONDS server=
+callers=${CALLERS:-8,16,24} port=${PORT:-8391} started=$SECONDS
 most=$(tr , '\n' <<<"$callers" | sort -n | tail -1)
 mkdir -p "$out"
-trap '[ -n "$server" ] && kill $server 2>/dev/null' EXIT
 
 common=("$model" --callers "$callers" --json "$out/runs.jsonl")
 [ -n "${GPU:-}" ] && common+=(--gpu)
@@ -33,13 +32,16 @@ run() { # name program options...
         [ -n "${GPU:-}" ] && args+=(-ngl 99)
         [ -n "${THREADS:-}" ] && args+=(-t "$THREADS" -tb "$THREADS")
         "$program" "${args[@]}" >"$out/$name.log" 2>&1 &
-        server=$!
+        local server=$!
+        # (The pipe below makes this a process of its own.)
+        trap 'kill $server 2>/dev/null' EXIT
         for _ in $(seq 120); do
             curl -s --noproxy '*' "http://127.0.0.1:$port/health" | grep -q '"ok"' && break
             sleep 1
         done
         "$caller" "${common[@]}" --label "$name" --server "127.0.0.1:$port" "$@"
-        kill $server; wait $server 2>/dev/null; server=
+        kill $server; wait $server 2>/dev/null
+        trap - EXIT
         ;;
     *)
         case " ${ONE_NODE:-} " in *" $name "*) set -- "$@" --one-node ;; esac
