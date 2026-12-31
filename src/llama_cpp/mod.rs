@@ -22,11 +22,9 @@
 //!   (not exposed at the FFI boundary)
 //! - the `projection.rs` (`activation-face` feature, calibration tooling
 //!   for downstream face nodes) is left in the host crate
-//! - the `ChatState` per-session bookkeeping is collapsed onto a fresh
-//!   per-call state, because `make_session_state` / `try_state` is a
-//!   host-only mechanism not reachable from the FFI surface. Multi-turn
-//!   coordination must therefore happen outside the plugin (consumer
-//!   side) for now.
+//! - the `ChatState` per-session bookkeeping is the node's own map of
+//!   session id to history, because `make_session_state` / `try_state` is a
+//!   host-only mechanism not reachable from the FFI surface.
 
 pub mod activation;
 pub(crate) mod audio;
@@ -34,11 +32,16 @@ pub(crate) mod audio_turn;
 pub mod backend;
 pub mod config;
 pub mod embedding;
+pub(crate) mod engine;
 pub mod generation;
 pub mod inference;
 pub(crate) mod kv_session;
 pub(crate) mod live_asr;
+pub(crate) mod speech;
+#[cfg(test)]
+mod session_tests;
 pub mod steer;
+pub(crate) mod worker;
 
 pub use activation::LlamaCppActivationNode;
 pub use config::{

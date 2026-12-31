@@ -163,6 +163,21 @@ pub struct LlamaCppGenerationConfig {
     /// Barge-in: spacing of the rollback points taken while a reply is
     /// spoken, i.e. the granularity of "what was heard".
     pub barge_in_checkpoint_ms: u64,
+
+    /// How long a turn may wait for a sequence when `max_sessions` sessions
+    /// are all in the middle of one, before it is refused with an error.
+    pub session_wait_ms: u64,
+
+    /// Prompt tokens read per step while other sessions' replies are being
+    /// written. Smaller keeps those replies smoother, larger starts new
+    /// replies sooner. Up to `batch_size` when nobody is speaking.
+    pub prompt_step_tokens: u32,
+
+    /// One pool of `context_size * max_sessions` cache cells for all
+    /// sessions, instead of a separate part for each. The same memory; it
+    /// lets llama.cpp compute any mix of sessions in one go. Default: on for
+    /// text replies, off with speech, transcription or an activation tap.
+    pub kv_unified: Option<bool>,
 }
 
 /// How audio input forms user turns (chat / speech response modes).
@@ -271,11 +286,20 @@ impl Default for LlamaCppGenerationConfig {
             audio_turns: AudioTurns::Clip,
             barge_in_keep_min_ms: 2000,
             barge_in_checkpoint_ms: 1000,
+            session_wait_ms: 10_000,
+            prompt_step_tokens: 256,
+            kv_unified: None,
         }
     }
 }
 
 impl LlamaCppGenerationConfig {
+    /// [`Self::kv_unified`], with its default filled in.
+    pub fn unified(&self) -> bool {
+        self.kv_unified
+            .unwrap_or(self.response_mode == ResponseMode::Text && self.activation_tap.is_none())
+    }
+
     /// Validate configuration.
     pub fn validate(&self) -> Result<(), String> {
         if self.model_path.is_empty() {
@@ -307,6 +331,9 @@ impl LlamaCppGenerationConfig {
         }
         if self.max_sessions == 0 {
             return Err("max_sessions must be > 0".to_string());
+        }
+        if self.prompt_step_tokens == 0 {
+            return Err("prompt_step_tokens must be > 0".to_string());
         }
         if self.barge_in_checkpoint_ms == 0 {
             return Err("barge_in_checkpoint_ms must be > 0".to_string());
