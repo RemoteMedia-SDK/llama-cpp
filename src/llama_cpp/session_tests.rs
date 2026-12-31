@@ -362,3 +362,123 @@ fn a_conversation_that_outgrows_its_context_ends_cleanly() {
         assert!(!say(&node, "b", "Hello").await.is_empty());
     });
 }
+
+fn loads() -> usize {
+    super::engine::LOADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+async fn stat(node: &LlamaCppGenerationNode, name: &str) -> u64 {
+    control(node, "stats", json!({ "kind": "get_stats" })).await.unwrap()[name].as_u64().unwrap()
+}
+
+#[test]
+fn nodes_started_together_load_the_model_once() {
+    run(async |model| {
+        let before = loads();
+        let starts: Vec<_> = (0..6)
+            .map(|i| {
+                let model = model.to_string();
+                // What is each node's own doesn't keep them from sharing.
+                let own = json!({ "system_prompt": format!("You are number {i}."), "temperature": 0.1 * i as f64, "max_tokens": 5 + i });
+                tokio::spawn(async move { node(&model, own).await })
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        for s in starts {
+            nodes.push(s.await.unwrap());
+        }
+        assert_eq!(loads(), before + 1);
+        for (i, n) in nodes.iter().enumerate() {
+            say(n, "call", "Hello").await;
+            assert!(history(n, "call").await.contains(&format!("You are number {i}.")));
+        }
+        // One worker with four sequences served them all.
+        assert_eq!(stat(&nodes[0], "sessions_cached").await, 4);
+        assert_eq!(stat(&nodes[5], "sessions_evicted").await, 2);
+
+        // Other settings: another context, the same weights.
+        let other = node(model, json!({ "context_size": 512 })).await;
+        let own = node(model, json!({ "share_worker": false })).await;
+        assert_eq!(loads(), before + 1);
+        assert_eq!(stat(&other, "sessions_cached").await + stat(&own, "sessions_cached").await, 0);
+
+        // The last one out unloads it; the next one loads it again.
+        drop((nodes, other, own));
+        for _ in 0..200 {
+            if super::engine::idle() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(super::engine::idle(), "workers are still running");
+        assert!(!say(&*node(model, json!({})).await, "call", "Hello").await.is_empty());
+        assert_eq!(loads(), before + 2);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_load_is_reported_to_all_and_can_be_tried_again() {
+    run(async |model| {
+        let path = std::env::temp_dir().join(format!("llama-cpp-plugin-test-{}.gguf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let name = path.to_str().unwrap().to_string();
+        for broken in [None, Some("not a model")] {
+            if let Some(content) = broken {
+                std::fs::write(&path, content).unwrap();
+            }
+            let tries: Vec<_> = (0..4)
+                .map(|_| {
+                    let p = params(&name, json!({}));
+                    tokio::spawn(async move { LlamaCppGenerationNode::from_params(&p).unwrap().initialize(&Ctx).await })
+                })
+                .collect();
+            for t in tries {
+                let e = t.await.unwrap().unwrap_err().to_string();
+                assert!(e.contains("Model load failed"), "{e}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(std::fs::canonicalize(model).unwrap(), &path).unwrap();
+        let reply = say(&*node(&name, json!({})).await, "call", "Hello").await;
+        std::fs::remove_file(&path).unwrap();
+        assert!(!reply.is_empty());
+    });
+}
+
+#[test]
+fn a_secret_stays_in_its_node() {
+    run(async |model| {
+        // Every node calls its session the same, as separate calls do.
+        let tell = format!("The secret word is {SECRET}. Remember it.");
+        let two = json!({ "max_sessions": 2 });
+        let teller = node(model, two.clone()).await;
+        say(&teller, "call", &tell).await;
+        let b = node(model, two.clone()).await;
+        assert_unknown(&b, "call", SECRET, model).await;
+        // Evicts the teller, and is then in its sequence.
+        let c = node(model, two.clone()).await;
+        assert_unknown(&c, "call", SECRET, model).await;
+
+        // The teller's node goes in the middle of a reply; the others' go on.
+        let long = "Count from one to twenty in words.";
+        let (c2, t2) = (c.clone(), tell.clone());
+        let other = tokio::spawn(async move { say(&c2, "call", long).await });
+        let call = tokio::spawn(async move { say(&teller, "call", &t2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        call.abort(); // held the last reference to the node
+        let _ = call.await;
+        assert!(!other.await.unwrap().is_empty());
+        let held = cached(&c, "call").await;
+        assert!(check_alone(model, &[("c".into(), held)]) < TOLERANCE);
+        for _ in 0..2 {
+            let next = node(model, two.clone()).await;
+            assert_unknown(&next, "call", SECRET, model).await;
+        }
+        assert_unknown(&b, "call", SECRET, model).await;
+        // One-shot calls leave nothing behind either.
+        b.process(RuntimeData::Text(tell.clone())).await.unwrap();
+        assert_unknown(&c, "call", SECRET, model).await;
+        assert!(stat(&c, "sessions_cached").await <= 2);
+    });
+}

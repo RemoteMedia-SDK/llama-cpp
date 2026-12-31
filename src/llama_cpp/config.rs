@@ -146,10 +146,10 @@ pub struct LlamaCppGenerationConfig {
     /// own chunking; LFM3-Audio live ASR uses 0.96 s chunks regardless).
     pub stream_step_ms: Option<u32>,
 
-    /// Sessions whose conversation stays cached (one KV sequence each).
-    /// The context holds `context_size` tokens per session; the least
-    /// recently used session is evicted (its history is kept and re-decoded
-    /// on its next turn).
+    /// Sessions whose conversation stays cached (one KV sequence each),
+    /// counted over all nodes that share the worker. The context holds
+    /// `context_size` tokens per session; the least recently used session
+    /// is evicted (its history is kept and re-decoded on its next turn).
     pub max_sessions: u32,
 
     /// How `RuntimeData::Audio` forms a user turn. See [`AudioTurns`].
@@ -163,6 +163,11 @@ pub struct LlamaCppGenerationConfig {
     /// Barge-in: spacing of the rollback points taken while a reply is
     /// spoken, i.e. the granularity of "what was heard".
     pub barge_in_checkpoint_ms: u64,
+
+    /// Share one worker (context and thread) with the other nodes of this
+    /// process that load the same model with the same settings. `false` gives
+    /// the node a context of its own; the weights are shared either way.
+    pub share_worker: bool,
 
     /// How long a turn may wait for a sequence when `max_sessions` sessions
     /// are all in the middle of one, before it is refused with an error.
@@ -286,6 +291,7 @@ impl Default for LlamaCppGenerationConfig {
             audio_turns: AudioTurns::Clip,
             barge_in_keep_min_ms: 2000,
             barge_in_checkpoint_ms: 1000,
+            share_worker: true,
             session_wait_ms: 10_000,
             prompt_step_tokens: 256,
             kv_unified: None,

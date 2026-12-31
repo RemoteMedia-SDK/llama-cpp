@@ -1,6 +1,22 @@
-//! Starting workers: load the model, create the context, run the loop.
+//! Which nodes share what.
+//!
+//! Nodes ask for a worker with [`attach`]. Within one process there is
+//!
+//! - one copy of the **weights** per model file and GPU offload, whatever
+//!   else the nodes want ([`load_model`]);
+//! - one **worker** (thread, context, `max_sessions` sequences) per set of
+//!   settings that a context is built from ([`worker_key`]). Everything else
+//!   (system prompt, tools, sampling, reply length, voice, barge-in rules)
+//!   travels with each turn and stays the node's own.
+//!
+//! Both are held weakly here: the last node to go takes them down. Nodes that
+//! ask while a worker is still loading wait for it and get the same result;
+//! after a failure the next one tries again.
 
-use std::sync::mpsc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use llama_cpp_4::context::params::{LlamaContextParams, LlamaFlashAttnType};
@@ -9,17 +25,23 @@ use llama_cpp_4::model::params::LlamaModelParams;
 use llama_cpp_4::model::LlamaModel;
 use llama_cpp_4::mtmd::{MtmdContext, MtmdContextParams};
 use remotemedia_plugin_sdk::types::Error;
-use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tracing::{error, info};
 
 use super::config::{GpuOffload, LlamaCppGenerationConfig, ResponseMode};
 use super::generation::{ChatTemplate, Shared};
 use super::worker::{Limits, Worker, WorkerRequest};
 
-/// A running worker. It stops when the last handle is dropped.
+/// What loading came to: whether the model has a "tts" template, or the error.
+type Loaded = Option<Result<bool, String>>;
+
+/// A worker, running or still loading. It stops when the last handle is
+/// dropped.
 pub(crate) struct WorkerHandle {
     requests: mpsc::Sender<WorkerRequest>,
+    loaded: watch::Receiver<Loaded>,
+    /// The thread has ended (it failed to load, or panicked).
+    over: Arc<AtomicBool>,
 }
 
 impl WorkerHandle {
@@ -30,36 +52,125 @@ impl WorkerHandle {
     }
 }
 
-/// Get a worker that serves `config`, ready for requests.
-pub(crate) async fn attach(config: &Arc<LlamaCppGenerationConfig>) -> Result<Arc<WorkerHandle>, Error> {
+struct Entry {
+    worker: Weak<WorkerHandle>,
+    thread: JoinHandle<()>,
+}
+
+fn workers() -> MutexGuard<'static, HashMap<String, Entry>> {
+    static WORKERS: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
+    WORKERS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The model file as it is now, and how much of it goes to the GPU.
+fn model_key(config: &LlamaCppGenerationConfig) -> String {
+    let path = std::fs::canonicalize(&config.model_path).unwrap_or_else(|_| config.model_path.clone().into());
+    let version = std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()));
+    format!("{path:?} {version:?} {}", n_gpu_layers(config))
+}
+
+/// Everything a worker's context is built from. Nodes that differ in any of
+/// it get different workers.
+fn worker_key(config: &LlamaCppGenerationConfig, node: u64) -> String {
+    format!(
+        "{} {:?}",
+        model_key(config),
+        (
+            (config.context_size, config.batch_size, config.max_sessions),
+            (config.unified(), config.prompt_step_tokens),
+            (config.backend.flash_attention, config.backend.threads, config.backend.threads_batch),
+            &config.mmproj_path,
+            (config.response_mode.speaks(), config.response_mode == ResponseMode::LiveAsr),
+            config.activation_tap.map(|t| t.layer),
+            (!config.share_worker).then_some(node),
+        )
+    )
+}
+
+/// Get a worker that serves `config`, ready for requests: a running one if
+/// its settings fit, else a new one.
+pub(crate) async fn attach(config: &Arc<LlamaCppGenerationConfig>, node: u64) -> Result<Arc<WorkerHandle>, Error> {
+    let worker = {
+        let mut workers = workers();
+        workers.retain(|_, e| e.worker.strong_count() > 0 || !e.thread.is_finished());
+        let key = worker_key(config, node);
+        let running = workers
+            .get(&key)
+            .and_then(|e| e.worker.upgrade())
+            .filter(|w| !w.over.load(Ordering::Acquire));
+        match running {
+            Some(worker) => {
+                info!(node, model = %config.model_path, "llama.cpp: sharing a running worker");
+                worker
+            }
+            None => {
+                // One that is shutting down frees its memory first.
+                let before = workers.remove(&key).map(|e| e.thread);
+                let (worker, thread) = start(config.clone(), before)?;
+                workers.insert(key, Entry { worker: Arc::downgrade(&worker), thread });
+                worker
+            }
+        }
+    };
+    let mut loaded = worker.loaded.clone();
+    let loaded = loaded.wait_for(Option::is_some).await.map(|l| l.clone());
+    let has_tts = match loaded {
+        Ok(Some(r)) => r.map_err(Error::Execution)?,
+        _ => return Err(Error::Execution("llama.cpp worker exited before reporting init result".into())),
+    };
+    if config.response_mode == ResponseMode::Tts && !has_tts {
+        return Err(Error::Execution(
+            "response_mode \"tts\" needs a model with a \"tts\" chat template (e.g. LFM3-Audio)".into(),
+        ));
+    }
+    Ok(worker)
+}
+
+fn start(
+    config: Arc<LlamaCppGenerationConfig>,
+    before: Option<JoinHandle<()>>,
+) -> Result<(Arc<WorkerHandle>, JoinHandle<()>), Error> {
+    /// Set even if the thread panics.
+    struct Over(Arc<AtomicBool>);
+    impl Drop for Over {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let (requests, inbox) = mpsc::channel();
-    let (ready, is_ready) = oneshot::channel();
-    let config = config.clone();
-    std::thread::Builder::new()
+    let (report, loaded) = watch::channel(None);
+    let over = Arc::new(AtomicBool::new(false));
+    let guard = Over(over.clone());
+    let thread = std::thread::Builder::new()
         .name("llama-cpp-gen".to_string())
         .spawn(move || {
-            let mut ready = Some(ready);
-            let r = serve(&config, &inbox, || ready.take().is_some_and(|r| r.send(Ok(())).is_ok()));
-            if let Err(e) = r {
+            let guard = guard;
+            if let Some(before) = before {
+                let _ = before.join();
+            }
+            if let Err(e) = serve(&config, &inbox, &report) {
                 error!("{}", e);
-                if let Some(ready) = ready.take() {
-                    let _ = ready.send(Err(e));
-                }
+                // Out of use before anyone hears of the failure, so that
+                // their next try starts afresh.
+                drop(guard);
+                let message = match e {
+                    Error::Execution(m) => m,
+                    e => e.to_string(),
+                };
+                report.send_replace(Some(Err(message)));
             }
         })
         .map_err(|e| Error::Execution(format!("Failed to spawn llama.cpp worker thread: {}", e)))?;
-    is_ready
-        .await
-        .map_err(|_| Error::Execution("llama.cpp worker exited before reporting init result".into()))??;
-    Ok(Arc::new(WorkerHandle { requests }))
+    Ok((Arc::new(WorkerHandle { requests, loaded, over }), thread))
 }
 
-/// Load everything, report through `ready` (which returns whether anyone is
-/// still interested), and serve `inbox` until every handle is gone.
+/// Load everything, `report` success, and serve `inbox` until every handle is
+/// gone.
 fn serve(
     config: &LlamaCppGenerationConfig,
     inbox: &mpsc::Receiver<WorkerRequest>,
-    ready: impl FnOnce() -> bool,
+    report: &watch::Sender<Loaded>,
 ) -> Result<(), Error> {
     let started = Instant::now();
     let backend = super::backend::get_or_init()?;
@@ -103,15 +214,10 @@ fn serve(
         Some(path) => Some(load_mtmd(path, &model, config)?),
         None => None,
     };
-    for (mode, name, has) in [
-        (ResponseMode::Tts, "tts", template.has_tts),
-        (ResponseMode::LiveAsr, "asr", template.has_asr),
-    ] {
-        if config.response_mode == mode && !has {
-            return Err(Error::Execution(format!(
-                "response_mode {mode:?} needs a model with a \"{name}\" chat template (e.g. LFM3-Audio)"
-            )));
-        }
+    if config.response_mode == ResponseMode::LiveAsr && !template.has_asr {
+        return Err(Error::Execution(
+            "response_mode \"live_asr\" needs a model with an \"asr\" chat template (e.g. LFM3-Audio)".into(),
+        ));
     }
 
     let ctx = model
@@ -129,9 +235,7 @@ fn serve(
         tts_template = template.has_tts,
         "llama.cpp worker: ready for inference"
     );
-    if !ready() {
-        return Ok(());
-    }
+    report.send_replace(Some(Ok(template.has_tts)));
 
     let shared = Shared { template: &template, model: &model, mtmd: mtmd.as_ref(), trims };
     let limits = Limits {
@@ -144,20 +248,62 @@ fn serve(
     Ok(())
 }
 
-fn load_model(config: &LlamaCppGenerationConfig) -> Result<LlamaModel, Error> {
-    let n_gpu_layers = match config.backend.gpu_offload {
+fn n_gpu_layers(config: &LlamaCppGenerationConfig) -> u32 {
+    match config.backend.gpu_offload {
         GpuOffload::None => 0,
         GpuOffload::All => 1000,
         GpuOffload::Layers(n) => u32::from(n),
+    }
+}
+
+/// Whether every worker has shut down.
+#[cfg(test)]
+pub(crate) fn idle() -> bool {
+    workers().values().all(|e| e.thread.is_finished())
+}
+
+/// Models loaded since the process started.
+#[cfg(test)]
+pub(crate) static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The model's weights, loaded only if no worker has them yet.
+fn load_model(config: &LlamaCppGenerationConfig) -> Result<Arc<LlamaModel>, Error> {
+    type Models = Mutex<HashMap<String, Arc<Mutex<Weak<LlamaModel>>>>>;
+    static MODELS: OnceLock<Models> = OnceLock::new();
+
+    let cell = {
+        let mut models = MODELS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+        // Drop the entries nobody uses or is about to use.
+        models.retain(|_, m| Arc::strong_count(m) > 1 || m.lock().map_or(false, |m| m.strong_count() > 0));
+        models.entry(model_key(config)).or_default().clone()
     };
+    // Held while loading: whoever else wants this model waits for it.
+    let mut cell = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(model) = cell.upgrade() {
+        info!(
+            model = %config.model_path,
+            "llama.cpp worker: the weights are loaded already; adding a context with other settings"
+        );
+        return Ok(model);
+    }
+    // The binding panics on this one.
+    if !std::path::Path::new(&config.model_path).is_file() {
+        return Err(Error::Execution(format!("Model load failed: no such file: {}", config.model_path)));
+    }
+    let n_gpu_layers = n_gpu_layers(config);
     info!(
         model = %config.model_path,
         n_gpu_layers,
         "llama.cpp worker: loading model (this may take 30-60 s for large GGUF files)"
     );
+    #[cfg(test)]
+    LOADS.fetch_add(1, Ordering::Relaxed);
     let params = LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers);
-    LlamaModel::load_from_file(super::backend::get_or_init()?, &config.model_path, &params)
-        .map_err(|e| Error::Execution(format!("Model load failed: {}", e)))
+    let model = LlamaModel::load_from_file(super::backend::get_or_init()?, &config.model_path, &params)
+        .map_err(|e| Error::Execution(format!("Model load failed: {}", e)))?;
+    let model = Arc::new(model);
+    *cell = Arc::downgrade(&model);
+    Ok(model)
 }
 
 /// Load the mmproj and check it can serve `config.response_mode`.

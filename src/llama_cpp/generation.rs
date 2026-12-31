@@ -454,7 +454,7 @@ impl AsyncStreamingNode for LlamaCppGenerationNode {
             &format!("Loading model: {}", self.config().model_path),
         );
 
-        let worker = super::engine::attach(&self.settings.config).await?;
+        let worker = super::engine::attach(&self.settings.config, self.id).await?;
         if self.worker.set(worker).is_err() {
             return Err(Error::Execution(
                 "LlamaCppGenerationNode worker already set (initialize() called twice?)".into(),
