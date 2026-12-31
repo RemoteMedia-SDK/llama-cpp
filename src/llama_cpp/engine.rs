@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use llama_cpp_4::context::params::{LlamaContextParams, LlamaFlashAttnType};
 use llama_cpp_4::context::tensor_capture::TensorCapture;
@@ -58,8 +58,9 @@ struct Entry {
     thread: JoinHandle<()>,
 }
 
+static WORKERS: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
+
 fn workers() -> MutexGuard<'static, HashMap<String, Entry>> {
-    static WORKERS: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
     WORKERS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -166,6 +167,31 @@ fn start(
     Ok((Arc::new(WorkerHandle { requests, loaded, over }), thread))
 }
 
+/// When the process ends, let workers whose nodes are gone finish freeing
+/// their memory: llama.cpp's own clean-up runs right after and would take away
+/// what they are using. (Windows stops all threads before that point.)
+#[cfg(not(windows))]
+fn wait_for_workers_at_exit() {
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn wait() {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            // Someone still holding the registry is shutting down with us.
+            let busy = WORKERS.get().and_then(|w| w.try_lock().ok()).map_or(true, |w| {
+                w.values().any(|e| e.worker.strong_count() == 0 && !e.thread.is_finished())
+            });
+            if !busy {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // SAFETY: `wait` doesn't unwind and only uses statics without destructors.
+    unsafe { atexit(wait) };
+}
+
 /// Load everything, `report` success, and serve `inbox` until every handle is
 /// gone.
 fn serve(
@@ -237,6 +263,9 @@ fn serve(
         tts_template = template.has_tts,
         "llama.cpp worker: ready for inference"
     );
+    // Exit handlers run last in, first out: after llama.cpp has set up its own.
+    #[cfg(not(windows))]
+    wait_for_workers_at_exit();
     report.send_replace(Some(Ok(template.has_tts)));
 
     let shared = Shared { template: &template, model: &model, mtmd: mtmd.as_ref(), trims };
