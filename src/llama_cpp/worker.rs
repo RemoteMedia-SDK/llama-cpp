@@ -51,10 +51,10 @@ use super::speech::Speaker;
 /// A session whose streamed audio went quiet for this long may be evicted.
 const OPEN_STREAM_GRACE: Duration = Duration::from_secs(10);
 
-/// Copying this many bytes of rollback state costs about as much as decoding
-/// one token again, so a snapshot is taken only once that many tokens would
-/// otherwise have to be repeated.
-const STATE_BYTES_PER_TOKEN: usize = 256 * 1024;
+/// Copying this many bytes of rollback state out and back costs at most about
+/// as much as reading one prompt token again, so a snapshot is taken only once
+/// that many tokens would otherwise have to be repeated.
+const STATE_BYTES_PER_TOKEN: usize = 1024 * 1024;
 
 /// A shorter common beginning isn't worth sharing.
 const MIN_SHARED_TOKENS: usize = 32;
@@ -226,6 +226,9 @@ struct Job<'a> {
     todo: VecDeque<Op>,
     /// End of what is decoded.
     n_past: i32,
+    /// The template writes replies differently once they are history (without
+    /// their think block): the next turn goes back to before this reply.
+    rewrites: bool,
     /// `todo` starts with reading this beginning, unless someone has it.
     beginning: Option<Arc<str>>,
     /// Prompt of a spoken reply, fed by the speech pipeline itself.
@@ -572,6 +575,7 @@ impl<'a> Worker<'a> {
             phase: Phase::Reading,
             todo: VecDeque::new(),
             n_past: 0,
+            rewrites: false,
             beginning: None,
             speech: None,
             msgs: Vec::new(),
@@ -664,11 +668,14 @@ impl<'a> Worker<'a> {
                     Op::Media { text: text.to_string(), clips: clips.to_vec(), start }
                 });
             }
-            // Where a point costs a state snapshot, a text turn does without:
-            // a barge-in then goes back to the last one before the turn.
+            job.rewrites = !mode.speaks() && env.template.rewrites_replies(env.model, &msgs, tools, choice);
             if env.trims || mode.speaks() || !clips.is_empty() {
                 job.todo.push_back(Op::Mark { label: base.clone(), keep: Keep::BeforeReply });
+            } else if job.rewrites {
+                job.todo.push_back(Op::Mark { label: base.clone(), keep: Keep::IfWorth });
             }
+            // Else a text turn does without the snapshot: a barge-in goes
+            // back to the last one before the turn.
             base
         };
 
@@ -1217,7 +1224,7 @@ impl<'a> Worker<'a> {
         sink.chunk("<|text_end|>".to_string())?;
         drop(sink);
 
-        let Some(text) = close else {
+        let Some(text) = close.filter(|_| !job.rewrites) else {
             self.done(i);
             return Ok(());
         };

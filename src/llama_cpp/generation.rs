@@ -1061,6 +1061,24 @@ impl ChatTemplate {
         (same && !head.is_empty()).then(|| head.to_string())
     }
 
+    /// Whether a reply that follows `msgs` looks different in the next turn's
+    /// prompt from what was decoded when it was written. Qwen's templates, for
+    /// one, leave the think block out of earlier replies.
+    pub(crate) fn rewrites_replies(
+        &self,
+        model: &llama_cpp_4::model::LlamaModel,
+        msgs: &[ChatMsg],
+        tools: Option<&serde_json::Value>,
+        tool_choice: Option<&serde_json::Value>,
+    ) -> bool {
+        let opening = self.render_or_fallback(model, msgs, true, tools, tool_choice);
+        let mut next = msgs.to_vec();
+        next.push(ChatMsg::text("assistant", "reply"));
+        next.push(ChatMsg::text("user", "next"));
+        let next = self.render_or_fallback(model, &next, false, tools, tool_choice);
+        !matches!((opening, next), (Ok(o), Ok(n)) if n.starts_with(&o))
+    }
+
     /// What the template puts after an assistant reply's content
     /// (`<|im_end|>\n` for ChatML), given the history before the reply.
     pub(crate) fn assistant_closing(

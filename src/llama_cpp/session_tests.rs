@@ -579,3 +579,24 @@ fn a_beginning_survives_whoever_read_it() {
         assert!(check_alone(model, &[("off".into(), cached(&off, "y").await)]) < TOLERANCE);
     });
 }
+
+#[test]
+fn a_later_turn_reads_only_what_is_new() {
+    run(async |model| {
+        let node = node(model, json!({ "system_prompt": long_system("the library") })).await;
+        say(&node, "a", QUESTIONS[0]).await;
+        let mut before = stat(&node, "prompt_tokens").await;
+        // At most the last reply, its frame and the new question; never the
+        // instructions or the whole conversation.
+        for turn in 0..6 {
+            say(&node, "a", QUESTIONS[turn % 4]).await;
+            let now = stat(&node, "prompt_tokens").await;
+            assert!(now - before < 130, "turn {turn} read {} tokens", now - before);
+            before = now;
+        }
+        assert_eq!(stat(&node, "prompts_shared").await, 0);
+        let held = cached(&node, "a").await;
+        drop(node);
+        assert!(check_alone(model, &[("a".into(), held)]) < TOLERANCE);
+    });
+}

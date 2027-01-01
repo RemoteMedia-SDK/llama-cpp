@@ -361,7 +361,10 @@ state (`llama_state_seq_*` with `PARTIAL_ONLY`, < 1 MiB, ~4 ms) and are
 restored before trimming the attention cache — verified bit-exact against
 an uninterrupted decode. Where that state is large (tens of MB on some
 hybrids), a snapshot is only taken if it is cheaper than decoding the same
-tokens again, and text turns go back to the end of the previous reply. Anything that doesn't match a checkpoint (history
+tokens again (roughly one token per MB), and at most three are kept per
+session, in host memory. Text turns go on from the end of the previous
+reply, or from before it if the chat template changes earlier replies
+(Qwen's drop the think block). Anything that doesn't match a checkpoint (history
 edits, `set_context`, eviction) falls back to a rebuild from history.
 
 **Barge-in** (`request_cancel`, `finalize_turn(interrupted)`, or a
