@@ -1,47 +1,28 @@
-//! Streaming tool-call accumulation and side-effect dispatch.
+//! Carries out the tool calls of a reply.
 //!
-//! **Inlined** from `remotemedia-core::llm::tool_dispatch` — the host
-//! module isn't reachable from a Path-3 plugin, but the generation
-//! node's streaming dispatch path needs `dispatch_tool_call` /
-//! `ToolCallAccum` to consume `<tool_call>{...}</tool_call>` blocks
-//! emitted by Qwen3 / Hermes / DeepSeek GGUFs.
+//! Adapted from `remotemedia-core::llm::tool_dispatch`, which isn't reachable
+//! from a Path-3 plugin. The calls come from `crate::tool_calls`.
 
 use remotemedia_plugin_sdk::types::{tag_text_str, Error, RuntimeData, TEXT_CHANNEL_DEFAULT};
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use crate::tool_calls::ToolCall;
 use crate::tool_spec::{ToolKind, ToolSpec};
-
-/// Per-index accumulator for `delta.tool_calls` deltas.
-#[derive(Debug, Default)]
-pub struct ToolCallAccum {
-    /// Streaming `tool_call.id`.
-    pub id: String,
-    pub name: String,
-    /// Stringified JSON fragment that, once concatenated, parses to
-    /// the tool-call argument object.
-    pub arguments: String,
-}
 
 fn lookup_tool<'a>(registry: &'a [ToolSpec], name: &str) -> Option<&'a ToolSpec> {
     registry.iter().find(|t| t.name == name)
 }
 
-/// Dispatch one accumulated tool call. See the host docs for the full
-/// routing matrix; this is a verbatim port.
+/// Dispatch one tool call. See the host docs for the full routing matrix.
 pub fn dispatch_tool_call<F>(
     registry: &[ToolSpec],
-    call: &ToolCallAccum,
+    call: &ToolCall,
     output_channel: &str,
     callback: &mut F,
 ) -> Result<(), Error>
 where
     F: FnMut(RuntimeData) -> Result<(), Error>,
 {
-    if call.name.is_empty() {
-        tracing::warn!("[llm] tool call with no name received; dropping");
-        return Ok(());
-    }
-
     let spec = match lookup_tool(registry, &call.name) {
         Some(s) => s,
         None => {
@@ -54,35 +35,22 @@ where
     };
 
     if spec.kind == ToolKind::ReturnValue {
-        tracing::warn!(
-            tool = %call.name,
-            "[llm] return_value tools require a second generation pass \
-             (not yet implemented in the streaming path); skipping"
-        );
-        return Ok(());
+        // The host answers with a `tool_result` of the same id.
+        return callback(RuntimeData::Json(json!({
+            "kind": "tool_call",
+            "id": call.id,
+            "name": call.name,
+            "arguments": call.arguments,
+        })));
     }
 
-    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|e| {
-        tracing::warn!(
-            tool = %call.name,
-            error = %e,
-            raw = %call.arguments,
-            "[llm] tool call arguments did not parse as JSON; treating as empty"
-        );
-        Value::Object(serde_json::Map::new())
-    });
-
+    let args = &call.arguments;
     let extract_string = |keys: &[&str]| -> Option<String> {
         for k in keys {
             if let Some(s) = args.get(*k).and_then(Value::as_str) {
                 if !s.is_empty() {
                     return Some(s.to_string());
                 }
-            }
-        }
-        if let Value::String(s) = &args {
-            if !s.is_empty() {
-                return Some(s.clone());
             }
         }
         None
@@ -106,7 +74,7 @@ where
                 }
             } else {
                 tracing::warn!(
-                    args = %call.arguments,
+                    args = ?call.arguments,
                     "[llm] `say` tool call had no recognisable text arg; nothing to synthesise"
                 );
             }
@@ -117,7 +85,7 @@ where
                 callback(RuntimeData::Text(tag_text_str(&text, "ui")))?;
             } else {
                 tracing::warn!(
-                    args = %call.arguments,
+                    args = ?call.arguments,
                     "[llm] `show` tool call had no recognisable content arg"
                 );
             }
@@ -132,15 +100,13 @@ where
                 callback(RuntimeData::Json(env))?;
             } else {
                 tracing::warn!(
-                    args = %call.arguments,
+                    args = ?call.arguments,
                     "[llm] `perform_motion` tool call had no recognisable prompt arg"
                 );
             }
         }
         "get_scene_state" | "perform_action" | "cancel_action" | "edit_motion_timeline" => {
-            let Some(mut envelope) = args.as_object().cloned() else {
-                return Err(Error::Execution("office tool arguments must be an object".into()));
-            };
+            let mut envelope = args.clone();
             envelope.insert("kind".into(), Value::String(call.name.clone()));
             if call.name == "get_scene_state" {
                 envelope.insert("request_id".into(), Value::String(call.id.clone()));
@@ -150,7 +116,7 @@ where
         other => {
             tracing::debug!(
                 tool = %other,
-                args = %call.arguments,
+                args = ?call.arguments,
                 "[llm] side_effect tool dispatched; no built-in handler — dropping"
             );
         }
@@ -166,12 +132,24 @@ mod office_tests {
         let registry: Vec<ToolSpec> = serde_json::from_value(serde_json::json!([{
             "name":"perform_action", "description":"Office action", "kind":"side_effect", "parameters":{"type":"object"}
         }])).unwrap();
-        let call = ToolCallAccum { id:"call-1".into(), name:"perform_action".into(),
-            arguments:r#"{"kind":"incorrect","action_id":"walk-1","verb":"walk","target":"desk"}"#.into() };
+        let arguments = serde_json::json!({ "kind":"incorrect", "action_id":"walk-1", "verb":"walk", "target":"desk" });
+        let call = ToolCall { name: "perform_action".into(), ..ToolCall::probe(&arguments, "") };
         let mut out = vec![];
         dispatch_tool_call(&registry, &call, "text", &mut |v| { out.push(v); Ok(()) }).unwrap();
         let RuntimeData::Json(v) = &out[0] else { panic!("expected action envelope") };
         assert_eq!(v["kind"], "perform_action");
         assert_eq!(v["action_id"], "walk-1");
+    }
+
+    #[test]
+    fn a_call_with_a_result_to_come_goes_to_the_host() {
+        let registry: Vec<ToolSpec> = serde_json::from_value(serde_json::json!([{
+            "name":"find_room", "description":"", "kind":"return_value", "parameters":{"type":"object"}
+        }])).unwrap();
+        let call = ToolCall { name: "find_room".into(), id: "call_7".into(), ..ToolCall::probe(&json!({ "nights": 2 }), "") };
+        let mut out = vec![];
+        dispatch_tool_call(&registry, &call, "text", &mut |v| { out.push(v); Ok(()) }).unwrap();
+        let RuntimeData::Json(v) = &out[0] else { panic!("expected a tool_call") };
+        assert_eq!(*v, json!({ "kind": "tool_call", "id": "call_7", "name": "find_room", "arguments": { "nights": 2 } }));
     }
 }

@@ -600,3 +600,261 @@ fn a_later_turn_reads_only_what_is_new() {
         assert!(check_alone(model, &[("a".into(), held)]) < TOLERANCE);
     });
 }
+
+// -- Tool calls. Only for models that write them in tags; others say so. ------
+
+use super::generation::{ChatMsg, ChatTemplate};
+use crate::tool_calls::ToolCall;
+
+fn writes_tags(model: &str) -> bool {
+    let backend = super::backend::get_or_init().unwrap();
+    let params = LlamaModelParams::default().with_vocab_only(true);
+    let model = LlamaModel::load_from_file(backend, model, &params).unwrap();
+    let tags = model.chat_template(None).unwrap_or_default().contains("<function=");
+    if !tags {
+        eprintln!("   skipped: this model doesn't write its tool calls in tags");
+    }
+    tags
+}
+
+/// The conversation that `RENDERED` shows.
+fn two_calls() -> (Value, Vec<ChatMsg>) {
+    let call = |name: &str, arguments: Value, result: &str| {
+        ToolCall { name: name.into(), ..ToolCall::probe(&arguments, result) }
+    };
+    let tools = json!([
+        { "type": "function", "function": { "name": "switch_lamp", "description": "Turn the caller's lamp <on> & off.",
+          "parameters": { "type": "object", "properties": { "on": { "type": "boolean" }, "room": { "type": "string" } },
+                          "required": ["on"] } } },
+    ]);
+    let booking = json!({ "time": "19:30", "people": 4, "tip": 2.0, "tags": ["quiet", "café"],
+        "contact": { "name": "O'Hara", "vip": false, "fax": null }, "note": "a < b\nsecond line" });
+    let first = ChatMsg {
+        calls: vec![
+            call("switch_lamp", json!({ "on": true, "room": "007" }), "{\"ok\": true}"),
+            call("book", booking, "Booked."),
+        ],
+        ..ChatMsg::text("assistant", "One moment.")
+    };
+    let second =
+        ChatMsg { calls: vec![call("switch_lamp", json!({ "on": false }), "ok")], ..ChatMsg::text("assistant", "") };
+    let messages = vec![
+        ChatMsg::text("system", "You are a receptionist."),
+        ChatMsg::text("user", "Lamp on, then a table."),
+        first,
+        ChatMsg::text("assistant", "Done, both."),
+        ChatMsg::text("user", "Thanks. Lamp off."),
+        second,
+    ];
+    (tools, messages)
+}
+
+/// What llama-server (`/apply-template`) makes of it with Qwen3.5's template.
+const RENDERED: &str = "<|im_start|>user\nLamp on, then a table.<|im_end|>\n<|im_start|>assistant\nOne moment.\n\n\
+<tool_call>\n<function=switch_lamp>\n<parameter=on>\nTrue\n</parameter>\n<parameter=room>\n007\n</parameter>\n\
+</function>\n</tool_call>\n<tool_call>\n<function=book>\n<parameter=time>\n19:30\n</parameter>\n\
+<parameter=people>\n4\n</parameter>\n<parameter=tip>\n2.0\n</parameter>\n<parameter=tags>\n[\"quiet\", \"café\"]\n\
+</parameter>\n<parameter=contact>\n{\"name\": \"O'Hara\", \"vip\": false, \"fax\": null}\n</parameter>\n\
+<parameter=note>\na < b\nsecond line\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n\
+<tool_response>\n{\"ok\": true}\n</tool_response>\n<tool_response>\nBooked.\n</tool_response><|im_end|>\n\
+<|im_start|>assistant\nDone, both.<|im_end|>\n<|im_start|>user\nThanks. Lamp off.<|im_end|>\n\
+<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=switch_lamp>\n<parameter=on>\nFalse\n\
+</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response>\
+<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+const RENDERED_TOOLS: &str = "<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"switch_lamp\", \
+\"description\": \"Turn the caller's lamp <on> & off.\", \"parameters\": {\"type\": \"object\", \"properties\": \
+{\"on\": {\"type\": \"boolean\"}, \"room\": {\"type\": \"string\"}}, \"required\": [\"on\"]}}}\n</tools>";
+
+#[test]
+fn calls_and_results_are_rendered_as_by_llama_server() {
+    run(async |model| {
+        if !writes_tags(model) {
+            return;
+        }
+        let backend = super::backend::get_or_init().unwrap();
+        let params = LlamaModelParams::default().with_vocab_only(true);
+        let model = LlamaModel::load_from_file(backend, model, &params).unwrap();
+        let (tools, messages) = two_calls();
+        let text =
+            ChatTemplate::from_model(&model).render_or_fallback(&model, &messages, true, Some(&tools), None).unwrap();
+        assert!(text.contains(RENDERED_TOOLS), "{text}");
+        assert_eq!(&text[text.find("<|im_start|>user").unwrap()..], RENDERED);
+    });
+}
+
+/// A turn of a host that answers each call with `answer(name, arguments)`:
+/// everything said, and the calls.
+async fn say_with_tools(
+    node: &LlamaCppGenerationNode,
+    session: &str,
+    words: &str,
+    answer: impl Fn(&str, &Value) -> String + Sync,
+) -> (String, Vec<Value>) {
+    let (mut said, mut calls) = (String::new(), Vec::new());
+    let mut todo = vec![RuntimeData::Text(words.into())];
+    while let Some(input) = todo.pop() {
+        node.process_streaming(input, Some(session.into()), |rd| {
+            match rd {
+                RuntimeData::Text(s) => said.push_str(&s),
+                RuntimeData::Json(call) => {
+                    assert_eq!(call["kind"], "tool_call");
+                    let content = answer(call["name"].as_str().unwrap(), &call["arguments"]);
+                    todo.push(RuntimeData::Json(json!({ "kind": "tool_result", "id": call["id"], "content": content })));
+                    calls.push(call);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(calls.len() < 8, "calls on and on: {calls:?}");
+    }
+    (said.replace("<|text_end|>", ""), calls)
+}
+
+fn hotel(max_sessions: usize) -> Value {
+    json!({
+        "system_prompt": "You work at the front desk of a hotel. When a guest asks for their room, \
+            call find_room with their name.",
+        "active_tools": ["find_room"],
+        "tools": [{
+            "name": "find_room", "description": "Find the room that a guest is staying in.", "kind": "return_value",
+            "parameters": { "type": "object", "required": ["guest", "nights"], "properties": {
+                "guest": { "type": "string", "description": "The guest's name" },
+                "nights": { "type": "integer", "description": "How many nights they stay" } } }
+        }],
+        "max_tokens": 96,
+        "max_sessions": max_sessions,
+    })
+}
+
+const GUESTS: [&str; 8] = ["Ada", "Bruno", "Cleo", "Daniel", "Emma", "Felix", "Greta", "Hugo"];
+
+fn ask(guest: &str, nights: usize) -> String {
+    format!("Please find the room of the guest {guest}, who stays {nights} nights.")
+}
+
+/// One caller: asks for a room, then asks again. `Err` says what went wrong.
+async fn find_room(node: &LlamaCppGenerationNode, s: &str, i: usize) -> Result<(), String> {
+    let (guest, room) = (GUESTS[i], format!("{}", 317 + 101 * i));
+    let words = ask(guest, i + 2);
+    let (said, calls) = say_with_tools(node, s, &words, |_, _| json!({ "room": room }).to_string()).await;
+    assert!(!said.contains(['<', '>', '{']), "a piece of a call was said: {said}");
+    let (again, _) = say_with_tools(node, s, "Sorry, what was the number?", |_, _| json!({ "room": room }).to_string()).await;
+    assert!(!again.contains(['<', '>', '{']), "a piece of a call was said: {again}");
+    eprintln!("   {guest}: {:?} -> {said:?}, {again:?}", calls.iter().map(|c| c["arguments"].to_string()).collect::<Vec<_>>());
+    let asked = calls.iter().any(|c| c["arguments"] == json!({ "guest": guest, "nights": i + 2 }));
+    if asked && said.contains(&room) && again.contains(&room) {
+        Ok(())
+    } else {
+        Err(format!("{guest}, room {room}: calls {calls:?}, said {said:?}, then {again:?}"))
+    }
+}
+
+#[test]
+fn a_tool_is_called_and_its_result_used() {
+    run(async |model| {
+        if !writes_tags(model) {
+            return;
+        }
+        let node = node(model, hotel(8)).await;
+        find_room(&node, "alone", 0).await.unwrap();
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let node = node.clone();
+                tokio::spawn(async move { find_room(&node, &format!("caller-{i}"), i).await })
+            })
+            .collect();
+        for c in calls {
+            c.await.unwrap().unwrap();
+        }
+        let mut held = Vec::new();
+        for i in 0..8 {
+            held.push((format!("caller-{i}"), cached(&node, &format!("caller-{i}")).await));
+        }
+        drop(node);
+        assert!(check_alone(model, &held) < TOLERANCE);
+    });
+}
+
+#[test]
+fn a_call_outlives_an_interruption_and_its_late_result_is_known() {
+    run(async |model| {
+        if !writes_tags(model) {
+            return;
+        }
+        let node = node(model, hotel(4)).await;
+        for (session, speaks_first) in [("a", false), ("b", true)] {
+            let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+            let (n, mut id_tx) = (node.clone(), Some(id_tx));
+            let turn = tokio::spawn(async move {
+                n.process_streaming(RuntimeData::Text(ask("Ada", 2)), Some(session.into()), |rd| {
+                    if let RuntimeData::Json(call) = &rd {
+                        id_tx.take().unwrap().send(call["id"].as_str().unwrap().to_string()).unwrap();
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            });
+            let id = id_rx.await.expect("the tool is called");
+            control(&node, session, json!({ "kind": "barge_in" })).await;
+            turn.await.unwrap();
+            assert!(history(&node, session).await.contains(&id), "the call is forgotten");
+            if speaks_first {
+                say(&node, session, "Wait a moment please.").await;
+            }
+            // The user interrupted or moved on: the result is noted, but
+            // nothing is said about it now.
+            let result = |content: &str| json!({ "kind": "tool_result", "id": id, "content": content });
+            let mut shown = 0;
+            node.process_streaming(RuntimeData::Json(result("{\"room\": 317}")), Some(session.into()), |_| {
+                shown += 1;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(shown, 0);
+            let (said, _) = say_with_tools(&node, session, "So which room is it?", |_, _| "{\"room\": 317}".into()).await;
+            assert!(said.contains("317"), "{said}");
+            // A result nobody waits for changes nothing.
+            let before = history(&node, session).await;
+            assert_eq!(control(&node, session, result("again")).await, None);
+            assert_eq!(before, history(&node, session).await);
+        }
+    });
+}
+
+#[test]
+fn a_wrong_call_goes_back_to_the_model() {
+    run(async |model| {
+        if !writes_tags(model) {
+            return;
+        }
+        // No model gets this right at once: the nights are a yes or no.
+        let mut params = hotel(4);
+        params["tools"][0]["parameters"]["properties"]["nights"]["type"] = json!("boolean");
+        let node = node(model, params).await;
+        let (mut said, mut calls) = (String::new(), Vec::new());
+        node.process_streaming(RuntimeData::Text(ask("Ada", 2)), Some("a".into()), |rd| {
+            match rd {
+                RuntimeData::Text(s) => said.push_str(&s),
+                RuntimeData::Json(call) => calls.push(call),
+                _ => {}
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let history = control(&node, "a", json!({ "kind": "get_history" })).await.unwrap();
+        eprintln!("   {said:?}, {} calls, {}", calls.len(), history["messages"]);
+        let first = &history["messages"][2]["tool_calls"][0];
+        assert!(first["result"].as_str().unwrap().starts_with("Error: parameter nights of find_room must be of type boolean"));
+        assert!(history["messages"][3]["role"] == "assistant", "the model went on");
+        assert!(calls.iter().all(|c| c["arguments"]["nights"].is_boolean()));
+        assert_eq!(said.matches("<|text_end|>").count(), 1);
+        assert!(!said.replace("<|text_end|>", "").contains(['<', '>', '{']), "{said}");
+    });
+}

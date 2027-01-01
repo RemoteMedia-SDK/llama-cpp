@@ -154,7 +154,7 @@ pub(crate) fn close<'a>(
     let rows_at_close = turn.rows_streamed - rows_before;
 
     let clip = Arc::new(std::mem::take(&mut turn.pcm));
-    let user = ChatMsg { role: "user".into(), content: media_marker().to_string(), audio: vec![clip] };
+    let user = ChatMsg { role: "user".into(), content: media_marker().to_string(), audio: vec![clip], calls: Vec::new() };
     let mut msgs = history.to_vec();
     msgs.push(user.clone());
     let base = Label::new(

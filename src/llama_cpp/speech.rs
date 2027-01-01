@@ -13,7 +13,8 @@ use llama_cpp_4::token::LlamaToken;
 use remotemedia_plugin_sdk::types::Error;
 use tracing::{debug, warn};
 
-use super::generation::{build_text_sampler, visible_piece, Env, EventSink, ReplyRecord, TextOut};
+use super::generation::{build_text_sampler, visible_piece, Env, EventSink, ReplyRecord, ReplyText, TextOut};
+use crate::tool_calls::End;
 
 fn mtmd_err(what: &str, e: MtmdError) -> Error {
     Error::Execution(format!("speech {what}: {e}"))
@@ -69,7 +70,7 @@ impl<'a> Speaker<'a> {
             seq,
             sampler: build_text_sampler(env.model, config, &[]),
             biases: Vec::new(),
-            out: TextOut::new(),
+            out: TextOut::new(env),
             h_state,
             next: None,
             n_steps: 0,
@@ -155,7 +156,7 @@ impl<'a> Speaker<'a> {
     }
 
     /// End the reply; a cancelled (barged-in) one sends nothing more, not
-    /// even the tail. Returns its text.
+    /// even the tail. Returns what it said.
     pub(crate) fn finish(
         mut self,
         env: &Env<'a>,
@@ -163,11 +164,18 @@ impl<'a> Speaker<'a> {
         sink: &EventSink,
         rec: Option<&mut ReplyRecord>,
         cancelled: bool,
-    ) -> Result<String, Error> {
+    ) -> Result<ReplyText, Error> {
         if !cancelled {
             self.gen.flush().map_err(|e| mtmd_err("flush", e))?;
             self.drain(env, ctx, sink, rec)?;
         }
-        self.out.finish(sink)
+        let end = if cancelled {
+            End::Interrupted
+        } else if self.n_steps >= env.config.max_audio_steps {
+            End::CutOff
+        } else {
+            End::Finished
+        };
+        self.out.finish(end, sink)
     }
 }

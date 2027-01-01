@@ -28,6 +28,7 @@
 //!   LlamaCppSteerNode       — Tensor / Text / Json → Text + Json (steering metadata)
 
 mod llama_cpp;
+mod tool_calls;
 mod tool_dispatch;
 mod tool_spec;
 

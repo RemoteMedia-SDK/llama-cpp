@@ -43,10 +43,11 @@ use super::config::ResponseMode;
 use super::generation::{
     audio_switch_biases, build_text_sampler, clips_of, lock_chat, resolve_barge_in, snapshot_last_token_hidden,
     user_msg_from, visible_piece, ChatMsg, ChatState, Env, EventSink, NodeSettings, RawAudio, ReplyRecord,
-    Slots, TextOut, TurnEvent, TurnInput,
+    ReplyText, Slots, TextOut, TurnEvent, TurnInput, TEXT_END,
 };
 use super::kv_session::{eval_with_media, rewind, seq_end, tokenize, Checkpoint, Clip, Label, SessionKey, SharedPrompts};
 use super::speech::Speaker;
+use crate::tool_calls::End;
 
 /// A session whose streamed audio went quiet for this long may be evicted.
 const OPEN_STREAM_GRACE: Duration = Duration::from_secs(10);
@@ -150,6 +151,8 @@ enum Keep {
     Always,
     /// If going back without it would repeat enough tokens to be worth it.
     IfWorth,
+    /// No: the next prompt goes on from here, or the template rewrites it.
+    Never,
 }
 
 /// A text reply being written.
@@ -518,6 +521,7 @@ impl<'a> Worker<'a> {
             WorkerRequest::BargeIn { conv, at, heard_ms, done } => {
                 let _done = done;
                 let env = self.shared.env(&conv.settings);
+                lock_chat(&conv.chat).interrupted = true;
                 let Some(slot) = self.slots.get(&key) else {
                     return;
                 };
@@ -551,11 +555,13 @@ impl<'a> Worker<'a> {
         if let Some(slot) = self.slots.get(&conv.key) {
             slot.state.reply = None;
         }
-        if !matches!(env.config.response_mode, ResponseMode::Tts | ResponseMode::LiveAsr) {
+        if let Some(results) = &input.results {
+            lock_chat(&conv.chat).add_results(results);
+        } else if !matches!(env.config.response_mode, ResponseMode::Tts | ResponseMode::LiveAsr) {
             let msg = user_msg_from(env, &input)?;
-            lock_chat(&conv.chat).messages.push(msg);
+            lock_chat(&conv.chat).add_user(msg);
         }
-        let _ = sink.chunk("<|text_end|>".to_string());
+        let _ = sink.chunk(TEXT_END.to_string());
         Ok(())
     }
 
@@ -603,14 +609,19 @@ impl<'a> Worker<'a> {
             slot.reset(&mut self.ctx);
             let text = super::audio::scrub_marker(&input.text);
             if text.trim().is_empty() {
-                return job.sink.expect("set above").chunk("<|text_end|>".to_string());
+                return job.sink.expect("set above").chunk(TEXT_END.to_string());
             }
             let prompt = env.template.render_tts(&text, config.tts_language.as_deref(), config.tts_voice.as_deref())?;
             job.speech = Some((prompt, MtmdAudioOutMode::Auto));
             self.jobs.push(job);
             return Ok(());
         }
-        if !input.stream_end && slot.state.open_turn.is_some() {
+        if let Some(results) = &input.results {
+            let go_on = lock_chat(&job.conv.chat).add_results(results);
+            if !go_on || slot.state.open_turn.is_some() {
+                return Ok(()); // the model sees them in a later turn
+            }
+        } else if !input.stream_end && slot.state.open_turn.is_some() {
             return Err(Error::Execution(
                 "an audio turn is being streamed for this session; send {\"kind\": \"audio_stream_end\"} first".into(),
             ));
@@ -637,7 +648,9 @@ impl<'a> Worker<'a> {
             job.n_reused = synced.reused;
             base
         } else {
-            msgs.push(user_msg_from(env, input)?);
+            if input.results.is_none() {
+                msgs.push(user_msg_from(env, input)?);
+            }
             let base = Label::new(
                 env.template.render_or_fallback(env.model, &msgs, false, tools, choice)?,
                 clips_of(&msgs),
@@ -671,11 +684,13 @@ impl<'a> Worker<'a> {
             job.rewrites = !mode.speaks() && env.template.rewrites_replies(env.model, &msgs, tools, choice);
             if env.trims || mode.speaks() || !clips.is_empty() {
                 job.todo.push_back(Op::Mark { label: base.clone(), keep: Keep::BeforeReply });
-            } else if job.rewrites {
+            } else if job.rewrites && input.results.is_none() {
                 job.todo.push_back(Op::Mark { label: base.clone(), keep: Keep::IfWorth });
             }
             // Else a text turn does without the snapshot: a barge-in goes
-            // back to the last one before the turn.
+            // back to the last one before the turn. So does the next turn if
+            // this is the reply to a tool's result, as the template rewrites
+            // the replies before it too.
             base
         };
 
@@ -717,10 +732,10 @@ impl<'a> Worker<'a> {
         }
 
         // The user's turn stays in history whatever happens to the reply.
-        {
+        if input.results.is_none() {
             let mut chat = lock_chat(&job.conv.chat);
             if chat.epoch == epoch {
-                chat.messages.push(msgs.last().expect("pushed above").clone());
+                chat.add_user(msgs.last().expect("pushed above").clone());
             }
         }
         debug!(
@@ -826,23 +841,25 @@ impl<'a> Worker<'a> {
         };
         info!(session = %job.conv.key, "llama.cpp worker: reply interrupted");
         let mut rest = None;
-        let text = match std::mem::replace(&mut job.phase, Phase::Closing) {
+        let reply = match std::mem::replace(&mut job.phase, Phase::Closing) {
             Phase::Writing(w) => {
                 // Already sent, so it belongs into the cache too.
                 rest = Some(w.next);
                 job.n_reply = w.n_tokens;
-                w.out.finish(&sink)
+                w.out.finish(End::Interrupted, &sink)
             }
             Phase::Speaking(s) => {
                 job.n_reply = s.n_steps;
                 s.finish(&job.env, &mut self.ctx, &sink, job.rec.as_mut(), true)
             }
-            Phase::Reading | Phase::Closing => Ok(String::new()),
+            Phase::Reading | Phase::Closing => Ok(ReplyText::default()),
         };
-        let _ = sink.chunk("<|text_end|>".to_string());
+        let _ = sink.chunk(TEXT_END.to_string());
         if let Some(rec) = job.rec.as_mut() {
             // The caller may be gone; what was written is still known.
-            rec.text = text.unwrap_or_default();
+            let reply = reply.unwrap_or_default();
+            rec.text = reply.text;
+            rec.calls = reply.calls;
         }
         job.todo.clear();
         job.speech = None;
@@ -902,6 +919,12 @@ impl<'a> Worker<'a> {
         let job = &mut self.jobs[i];
         let Some(slot) = self.slots.get(&job.conv.key) else { return };
         let exact = n_past == job.n_past;
+        if keep == Keep::Never {
+            if exact {
+                slot.set_live(label, n_past);
+            }
+            return;
+        }
         let cp = if job.env.trims {
             Checkpoint::mark(label.clone(), n_past)
         } else {
@@ -1120,7 +1143,7 @@ impl<'a> Worker<'a> {
             snapshot("input", 0);
             // A speech-capable model must not open an audio reply in text mode.
             let sampler = Sampler::new(&job.env, &audio_switch_biases(job.env.model));
-            job.phase = Phase::Writing(Writer { sampler, out: TextOut::new(), next: LlamaToken(0), n_tokens: 0 });
+            job.phase = Phase::Writing(Writer { sampler, out: TextOut::new(&job.env), next: LlamaToken(0), n_tokens: 0 });
         } else if let Phase::Writing(w) = &job.phase {
             let every = tap.map_or(0, |t| t.every_n_tokens);
             if every > 0 && w.n_tokens % every == 0 {
@@ -1131,15 +1154,15 @@ impl<'a> Worker<'a> {
             return Err(Error::Execution("nothing to sample for".into()));
         };
         if w.n_tokens >= job.env.config.max_tokens {
-            return self.complete(i);
+            return self.complete(i, End::CutOff);
         }
         if job.n_past + 1 >= self.limits.context {
             warn!(session = %job.conv.key, context_size = self.limits.context, "reply ends: the session's context is full");
-            return self.complete(i);
+            return self.complete(i, End::CutOff);
         }
         let token = w.sampler.sample(&self.ctx, row)?;
         if job.env.model.is_eog_token(token) {
-            return self.complete(i);
+            return self.complete(i, End::Finished);
         }
         w.next = token;
         let before = w.out.text().len();
@@ -1168,28 +1191,29 @@ impl<'a> Worker<'a> {
             slot.leave();
         }
         if over {
-            self.complete(i)?;
+            self.complete(i, End::Finished)?;
         }
         Ok(())
     }
 
     /// The reply is complete: put it into history, let the caller go, and
     /// close it in the cache together with the next decodes.
-    fn complete(&mut self, i: usize) -> Result<(), Error> {
+    /// (`end` is for written replies; a speaker knows its own.)
+    fn complete(&mut self, i: usize, end: End) -> Result<(), Error> {
         let job = &mut self.jobs[i];
         let Some(sink) = job.sink.take() else { return Ok(()) };
-        let (text, spoke) = match std::mem::replace(&mut job.phase, Phase::Closing) {
+        let (reply, spoke) = match std::mem::replace(&mut job.phase, Phase::Closing) {
             Phase::Writing(w) => {
                 job.n_reply = w.n_tokens;
-                (w.out.finish(&sink)?, false)
+                (w.out.finish(end, &sink)?, false)
             }
             Phase::Speaking(s) => {
                 job.n_reply = s.n_steps;
-                let text = s.finish(&job.env, &mut self.ctx, &sink, job.rec.as_mut(), false)?;
+                let reply = s.finish(&job.env, &mut self.ctx, &sink, job.rec.as_mut(), false)?;
                 job.n_past = seq_end(&self.ctx, job.seq);
-                (text, job.rec.as_ref().is_some_and(|r| r.spoke))
+                (reply, job.rec.as_ref().is_some_and(|r| r.spoke))
             }
-            Phase::Reading | Phase::Closing => (String::new(), false),
+            Phase::Reading | Phase::Closing => (ReplyText::default(), false),
         };
         let first_output_ms = job
             .rec
@@ -1207,36 +1231,67 @@ impl<'a> Worker<'a> {
             "llama.cpp worker: generation complete"
         );
 
+        let ReplyText { text, calls, written } = reply;
+        let called = !calls.is_empty();
         let mut close = None;
         if let Some(rec) = job.rec.as_mut() {
             rec.text = text.clone();
-            if !text.is_empty() || spoke {
+            rec.calls = calls.clone();
+            if !text.is_empty() || spoke || called {
+                // Around calls, the template sets the space.
+                let text = if called { text.trim() } else { &text };
+                let msg = ChatMsg { calls, ..ChatMsg::text("assistant", text) };
                 let mut chat = lock_chat(&job.conv.chat);
                 if chat.epoch == job.epoch {
-                    chat.messages.push(ChatMsg::text("assistant", text.clone()));
+                    chat.messages.push(msg.clone());
                     rec.committed = true;
                     rec.assistant_index = chat.messages.len() - 1;
-                    close = Some(text);
+                    close = Some(msg);
                 }
             }
         }
         // History is up to date: the caller's stream may end.
-        sink.chunk("<|text_end|>".to_string())?;
+        sink.chunk(TEXT_END.to_string())?;
         drop(sink);
 
-        let Some(text) = close.filter(|_| !job.rewrites) else {
+        // With results to come, the next prompt is still in the same turn,
+        // whose replies no template rewrites.
+        let Some(mut msg) = close.filter(|m| !job.rewrites || m.calls.iter().any(|c| c.awaited || c.failed)) else {
             self.done(i);
             return Ok(());
         };
         let (env, tools) = (&job.env, job.conv.settings.tools_json.as_ref());
         let choice = env.config.tool_choice.as_ref();
-        let closing = env.template.assistant_closing(env.model, &job.msgs, tools, choice)?;
-        job.msgs.push(ChatMsg::text("assistant", text));
+        let closing = if called {
+            // The cache holds the calls as the model wrote them, which the
+            // template may write differently. Then the next turn reads them
+            // again, without the results, which are not in the cache yet.
+            msg.calls.iter_mut().for_each(|c| c.result = None);
+            let opening = env.template.render_or_fallback(env.model, &job.msgs, true, tools, choice)?;
+            job.msgs.push(msg);
+            let whole = env.template.render_or_fallback(env.model, &job.msgs, false, tools, choice)?;
+            let Some(rest) = whole.strip_prefix(&(opening + &written)) else {
+                debug!(session = %job.conv.key, "the template writes these calls differently; not kept in the cache");
+                self.done(i);
+                return Ok(());
+            };
+            rest.to_string()
+        } else {
+            let closing = env.template.assistant_closing(env.model, &job.msgs, tools, choice)?;
+            job.msgs.push(msg);
+            closing
+        };
         let label = Label::new(
             env.template.render_or_fallback(env.model, &job.msgs, false, tools, choice)?,
             clips_of(&job.msgs),
         );
-        let keep = if env.config.response_mode.speaks() || !label.clips.is_empty() { Keep::Always } else { Keep::IfWorth };
+        let keep = if job.rewrites {
+            Keep::Never
+        } else if env.config.response_mode.speaks() || !label.clips.is_empty() {
+            Keep::Always
+        } else {
+            Keep::IfWorth
+        };
         job.todo.push_back(Op::Tokens(tokenize(env.model, &closing, false)?));
         job.todo.push_back(Op::Mark { label, keep });
         Ok(())

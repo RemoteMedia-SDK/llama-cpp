@@ -57,7 +57,8 @@ abi_stable = "0.11"
 async-trait = "0.1"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# The order of a tool's fields and of a call's arguments is the model's prompt.
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "1"
 bytemuck = { version = "1.14", features = ["derive"] }
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "time"] }
@@ -84,6 +85,9 @@ minijinja = { version = "2", default-features = false, features = [
     "multi_template",
     "loop_controls",
     "json",
+    "preserve_order",
+    # `loop.previtem` / `loop.nextitem`, which templates join tool results with.
+    "adjacent_loop_items",
 ] }
 minijinja-contrib = { version = "2", default-features = false, features = ["pycompat"] }
 

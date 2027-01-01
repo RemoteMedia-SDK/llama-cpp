@@ -194,17 +194,63 @@ cdylib (or anywhere on `LD_LIBRARY_PATH`), and dlopen the cdylib.
   `Tensor` envelopes with `metadata.kind = "activation_tap"`
   alongside text chunks. Used by emotion-driven face nodes.
 - **Tool calls**: built-in `say` / `show` tools plus arbitrary
-  user-defined entries in `tools: [...]`. The streaming output is
-  parsed for `<tool_call>{...}</tool_call>` blocks (Qwen3 / Hermes /
-  DeepSeek format); each block is stripped from the text stream and
-  dispatched.
+  user-defined entries in `tools: [...]`. See "Tool calls" below.
 - **Chat templates**: the GGUF's embedded Jinja chat template is
   rendered via [minijinja](https://crates.io/crates/minijinja) with
   `tools`, `tool_choice`, and `enable_thinking=false` kwargs so
   Qwen3-style templates produce the `# Tools` system block. HF
   `{% generation %}` tags are stripped first (minijinja has no such tag),
   so templates like LFM3's compile instead of falling back to
-  llama.cpp's built-in renderer, which drops tools.
+  llama.cpp's built-in renderer, which drops tools. `tojson` and `string`
+  write what Python's do, so the prompt is the one the model was trained on.
+
+### Tool calls
+
+Calls are taken out of the text stream while it arrives, in both common forms:
+
+```text
+<tool_call>{"name": "find_room", "arguments": {"nights": 2}}</tool_call>
+<tool_call><function=find_room><parameter=nights>2</parameter></function></tool_call>
+```
+
+The first is written by Qwen3, Hermes and DeepSeek models, the second by
+Qwen3-Coder and Qwen3.5; the model's chat template tells which to expect.
+No piece of a call appears in the text, also if the reply is cut off or
+interrupted inside one. In the second form, values get the types of the
+tool's `parameters` schema.
+
+What happens with a call depends on the tool's `kind`:
+
+- `"side_effect"` (default): the call is the output, and no result goes back to
+  the model. Only for tools with a handler in the node: `say`, `show`,
+  `perform_motion` and the scene tools. Calls of others are dropped.
+- `"return_value"`: the node emits
+
+  ```json
+  { "kind": "tool_call", "id": "call_7", "name": "find_room", "arguments": { "nights": 2 } }
+  ```
+
+  and ends its turn. Send the result into the same session, as text or any JSON:
+
+  ```json
+  { "kind": "tool_result", "id": "call_7", "content": { "room": 317 } }
+  ```
+
+  When no result of the reply's calls is missing, the model goes on, and that
+  message's output is its next reply. If the user has spoken in the meantime, a
+  late result only goes into the history. A result may be sent while the reply
+  is still being written.
+
+A call that can't be read, names an unknown tool or has a value of the wrong
+type isn't carried out. The model gets the error as the call's result and goes
+on at once, at most twice per turn. Missing required parameters are not
+checked: answer with an error yourself.
+
+Calls and results stay in the conversation as the template expects them. A
+barge-in doesn't undo a call, even if the rest of the reply is rolled back. A
+result that comes after it waits for the user's next words.
+`process()` returns a single text, which contains any calls as
+`<tool_call>{...}</tool_call>`.
 
 ### Audio in / speech out (LFM3-Audio)
 
@@ -474,9 +520,11 @@ This is a mechanical port. Two structural changes worth calling out:
    dispatcher directly and relies on the universal future-drop
    cancellation pathway.
 
-`<think>...</think>` stripping, `<tool_call>` parsing + dispatch,
-the activation-tap side channel, the embedded-Jinja chat template
-render path, and the `<|text_end|>` sentinel all behave identically.
+Calls in tags, tool results and errors that go back to the model (see "Tool
+calls") are additions of the plugin. `<think>...</think>` stripping, dispatch
+of `side_effect` tools, the activation-tap side channel, the embedded-Jinja
+chat template render path, and the `<|text_end|>` sentinel all behave
+identically.
 
 ## License
 
