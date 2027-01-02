@@ -22,8 +22,8 @@ pub enum ToolKind {
     /// Tool is consumed inline by the LLM node — the call IS the
     /// output. No result is fed back to the model.
     SideEffect,
-    /// Tool's return value should be fed back to the model on a second
-    /// generation pass. Not implemented in the Rust SSE pipeline yet.
+    /// The host gets a `tool_call` envelope and answers with a `tool_result`;
+    /// the model then goes on with the result.
     ReturnValue,
 }
 
@@ -45,8 +45,8 @@ pub struct ToolSpec {
     /// Whether barge-in is allowed to cancel mid-tool-call. See the
     /// host-side docs in `crates/core/src/nodes/tool_spec.rs` for the
     /// full lifecycle. The plugin honours this field via the
-    /// `ToolCallStripper` → `dispatch_tool_call` chain — see
-    /// `src/llama_cpp/generation.rs::stream_events_with_tool_dispatch`.
+    /// `CallReader` → `dispatch_tool_call` chain — see `Dispatcher` in
+    /// `src/llama_cpp/generation.rs`.
     /// **Note**: the host's `CancelGate` machinery is not reachable
     /// from this plugin, so non-cancelable tools currently rely on
     /// the universal future-drop suppression. Behavioural difference

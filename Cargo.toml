@@ -40,8 +40,12 @@ crate-type = ["cdylib", "rlib"]
 # symbol for dlopen. Disable when linking multiple plugins as rlibs
 # in one binary (symbol collision).
 [features]
-default = ["plugin-export"]
+# `cuda` (default on) builds the CUDA backend. For a CPU-only build:
+# `cargo build --no-default-features --features plugin-export`. A crate that
+# links this one with `default-features = false` must add `cuda` itself.
+default = ["plugin-export", "cuda"]
 plugin-export = []
+cuda = ["llama-cpp-4/cuda", "llama-cpp-sys-4/cuda"]
 
 # Path-3 hand-rolled plugin: depends ONLY on the skinny
 # `remotemedia-plugin-sdk` umbrella plus the heavy llama-cpp /
@@ -53,7 +57,8 @@ abi_stable = "0.11"
 async-trait = "0.1"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# The order of a tool's fields and of a call's arguments is the model's prompt.
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "1"
 bytemuck = { version = "1.14", features = ["derive"] }
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "time"] }
@@ -66,12 +71,10 @@ tracing = "0.1"
 # the llama.cpp version: llama-cpp-4 0.8.0 vendors llama.cpp v0.6.0.
 # `mtmd` enables the multimodal (audio in / speech out) API. Qwen3.6 MTP
 # support (`MtpSession`, `LlamaContextType::Mtp`) has been present since
-# 0.3.0. The CUDA execution backend is
-# always on for the plugin — consumers building on machines without the
-# CUDA toolkit will need to either disable `cuda` here or have CUDA
-# available at link time (see README).
-llama-cpp-4 = { version = "0.12.0", features = ["cuda", "mtmd"] }
-llama-cpp-sys-4 = { version = "0.12.0", features = ["cuda", "mtmd"] }
+# 0.3.0. The CUDA execution backend comes with this crate's default
+# `cuda` feature.
+llama-cpp-4 = { version = "0.12.0", features = ["mtmd"] }
+llama-cpp-sys-4 = { version = "0.12.0", features = ["mtmd"] }
 encoding_rs = "0.8"
 # Resamples `RuntimeData::Audio` input to the mmproj audio encoder's rate.
 rubato = "0.15"
@@ -82,9 +85,14 @@ minijinja = { version = "2", default-features = false, features = [
     "multi_template",
     "loop_controls",
     "json",
+    "preserve_order",
+    # `loop.previtem` / `loop.nextitem`, which templates join tool results with.
+    "adjacent_loop_items",
 ] }
 minijinja-contrib = { version = "2", default-features = false, features = ["pycompat"] }
 
 [dev-dependencies]
 # Examples only: surface the node's tracing output (RUST_LOG=info|warn).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# `concurrent_callers` talks HTTP to a llama-server.
+tokio = { version = "1", features = ["net", "io-util"] }

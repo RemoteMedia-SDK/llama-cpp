@@ -41,7 +41,7 @@ pub(crate) fn push<'a>(
     slot: &mut SessionSlot<'a>,
     ctx: &mut LlamaContext,
     audio: &RawAudio,
-    sink: &EventSink<'_>,
+    sink: &EventSink,
 ) -> Result<(), Error> {
     let mtmd = env.mtmd.ok_or_else(|| Error::Execution("live_asr needs mmproj_path".into()))?;
     let rate_out = u32::try_from(mtmd.audio_sample_rate()).unwrap_or(16_000);
@@ -73,7 +73,7 @@ pub(crate) fn control<'a>(
     slot: &mut SessionSlot<'a>,
     ctx: &mut LlamaContext,
     end: bool,
-    sink: &EventSink<'_>,
+    sink: &EventSink,
 ) -> Result<(), Error> {
     let seq = slot.seq;
     let Some(l) = slot.state.live.as_mut() else {
@@ -149,7 +149,7 @@ fn pump(
     l: &mut LiveAsr<'_>,
     ctx: &mut LlamaContext,
     seq: i32,
-    sink: &EventSink<'_>,
+    sink: &EventSink,
 ) -> Result<bool, Error> {
     loop {
         let step = l
@@ -180,7 +180,10 @@ fn pump(
         }
         l.n_past = decode_rows(ctx, &mut l.batch, l.stream.rows(), l.stream.n_embd(), l.n_past, seq)?;
 
-        let token = l.sampler.sample(ctx, -1);
+        let token = l
+            .sampler
+            .try_sample(ctx, -1)
+            .map_err(|e| Error::Execution(format!("live_asr: sampling: {e}")))?;
         l.last_token = Some(token);
         // Pad / word-boundary / chunk tokens are control tokens: hidden.
         let bytes = visible_piece(env.model, token)?;
@@ -195,7 +198,7 @@ fn pump(
     }
 }
 
-fn emit_final(l: &mut LiveAsr<'_>, end: bool, sink: &EventSink<'_>) -> Result<(), Error> {
+fn emit_final(l: &mut LiveAsr<'_>, end: bool, sink: &EventSink) -> Result<(), Error> {
     l.awaiting_final = false;
     let text = std::mem::take(&mut l.pending_text);
     let audio_ms = l.n_samples * 1000 / u64::from(l.rate.max(1));
